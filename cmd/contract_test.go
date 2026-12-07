@@ -3,11 +3,13 @@ package cmd_test
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/spf13/keymaker/cmd"
 )
@@ -218,6 +220,11 @@ type ttyBuffer struct{ bytes.Buffer }
 func (*ttyBuffer) IsTerminal() bool { return true }
 
 func TestColorOnlyOnATerminal(t *testing.T) {
+	// Isolate the palette from the ambient shell: NO_COLOR or TERM=dumb
+	// exported by the person (or CI) running the tests must not decide
+	// whether a terminal gets color.
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("TERM", "xterm-256color")
 	h := newHarness(t)
 	path := h.localFile(t, "app.env", "KEY=old\n", 0o600)
 	run := func(stdout interface {
@@ -310,6 +317,14 @@ func TestHelp(t *testing.T) {
 		_, stderr, _ = runCode(t, nil, "keys", "list", "--jsn")
 		if !strings.Contains(stderr, "did you mean --json") {
 			t.Errorf("stderr %q", stderr)
+		}
+		_, stderr, code := runCode(t, nil, "keys", "updat", "KEY")
+		if code != cmd.ExitUsage || !strings.Contains(stderr, "Did you mean this?") || !strings.Contains(stderr, "update") {
+			t.Errorf("subcommand typo: exit %d stderr %q", code, stderr)
+		}
+		_, stderr, code = runCode(t, nil, "keys", "list", "extra-arg")
+		if code != cmd.ExitUsage || !strings.Contains(stderr, "takes no arguments") {
+			t.Errorf("extra argument: exit %d stderr %q", code, stderr)
 		}
 	})
 	t.Run("completion", func(t *testing.T) {
@@ -516,5 +531,64 @@ func TestTerminalRendering(t *testing.T) {
 	stdout, _, code := runCode(t, nil, "backups", "list", "-f", path)
 	if code != 0 || len(backups) != 1 || stdout != backups[0]+"\n" {
 		t.Errorf("backups list = %q (exit %d), want %v", stdout, code, backups)
+	}
+}
+
+// slowReader delivers its value only after delay, standing in for a pipe
+// that has not produced the secret yet.
+type slowReader struct {
+	delay time.Duration
+	data  string
+}
+
+func (r slowReader) Read(p []byte) (int, error) {
+	time.Sleep(r.delay)
+	return copy(p, r.data), io.EOF
+}
+
+// TestTimeoutBoundsStdin: --timeout bounds the --from - read, and a value
+// delivered after the deadline is neither written nor backed up.
+func TestTimeoutBoundsStdin(t *testing.T) {
+	h := newHarness(t)
+	path := h.localFile(t, "app.env", "KEY=old\n", 0o600)
+	var out, errs bytes.Buffer
+	start := time.Now()
+	code := cmd.Run(t.Context(),
+		[]string{"keys", "update", "KEY", "-f", path, "--from", "-", "--timeout", "100ms", "--json"},
+		slowReader{delay: 2 * time.Second, data: "late\n"}, &out, &errs)
+	elapsed := time.Since(start)
+
+	if code != cmd.ExitFailure {
+		t.Fatalf("exit = %d, want %d; stderr %q", code, cmd.ExitFailure, errs.String())
+	}
+	if elapsed > time.Second {
+		t.Errorf("waited %s for a late value; --timeout did not bound stdin", elapsed)
+	}
+	if out.Len() != 0 {
+		t.Errorf("stdout = %q, want empty", out.String())
+	}
+	var e errorEnvelope
+	if err := json.Unmarshal(errs.Bytes(), &e); err != nil {
+		t.Fatalf("stderr is not a JSON error: %q", errs.String())
+	}
+	if e.Error.Code != "TIMEOUT" || !e.Error.Retryable || !strings.Contains(e.Error.Run, "--timeout") {
+		t.Errorf("error = %+v, want TIMEOUT with a --timeout hint", e.Error)
+	}
+	if data, _ := os.ReadFile(path); string(data) != "KEY=old\n" {
+		t.Errorf("file written after the deadline: %q", data)
+	}
+	if bak, _ := filepath.Glob(path + ".bak-keymaker-*"); len(bak) != 0 {
+		t.Errorf("backup written after the deadline: %v", bak)
+	}
+}
+
+// TestStdinFileHint: -f - is refused with an explanation, not a touch hint.
+func TestStdinFileHint(t *testing.T) {
+	_, stderr, code := runCode(t, nil, "keys", "list", "-f", "-")
+	if code != cmd.ExitNotFound {
+		t.Fatalf("exit = %d, want %d; stderr %q", code, cmd.ExitNotFound, stderr)
+	}
+	if !strings.Contains(stderr, "--from -") || strings.Contains(stderr, "touch -") {
+		t.Errorf("stderr %q lacks a usable -f - hint", stderr)
 	}
 }

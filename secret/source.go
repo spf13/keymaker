@@ -40,7 +40,7 @@ func Prompt(ctx context.Context, key string, in *os.File, out io.Writer) (Value,
 	if err != nil {
 		return Value{}, fmt.Errorf("reading terminal state: %w", err)
 	}
-	fmt.Fprintf(out, "Value for %s (input hidden): ", key)
+	_, _ = fmt.Fprintf(out, "Value for %s (input hidden): ", key)
 	type result struct {
 		b   []byte
 		err error
@@ -55,10 +55,10 @@ func Prompt(ctx context.Context, key string, in *os.File, out io.Writer) (Value,
 	case r = <-done:
 	case <-ctx.Done():
 		_ = term.Restore(fd, state)
-		fmt.Fprintln(out)
+		_, _ = fmt.Fprintln(out)
 		return Value{}, context.Cause(ctx)
 	}
-	fmt.Fprintln(out)
+	_, _ = fmt.Fprintln(out)
 	if r.err != nil {
 		return Value{}, fmt.Errorf("reading hidden input: %w", r.err)
 	}
@@ -68,12 +68,30 @@ func Prompt(ctx context.Context, key string, in *os.File, out io.Writer) (Value,
 	return Value{b: r.b}, nil
 }
 
-// FromStdin reads the secret from r, stripping one trailing line ending.
-func FromStdin(r io.Reader) (Value, error) {
-	b, err := io.ReadAll(r)
-	if err != nil {
-		return Value{}, fmt.Errorf("reading stdin: %w", err)
+// FromStdin reads the secret from r, stripping one trailing line ending. It
+// stops waiting when ctx is canceled or its deadline passes, so --timeout
+// bounds a pipe that has not delivered the value yet; the read may still be
+// blocked in its goroutine, which dies with the process.
+func FromStdin(ctx context.Context, r io.Reader) (Value, error) {
+	type result struct {
+		b   []byte
+		err error
 	}
+	done := make(chan result, 1)
+	go func() {
+		b, err := io.ReadAll(r)
+		done <- result{b: b, err: err}
+	}()
+	var res result
+	select {
+	case res = <-done:
+	case <-ctx.Done():
+		return Value{}, context.Cause(ctx)
+	}
+	if res.err != nil {
+		return Value{}, fmt.Errorf("reading stdin: %w", res.err)
+	}
+	b := res.b
 	b = bytes.TrimSuffix(b, []byte("\n"))
 	b = bytes.TrimSuffix(b, []byte("\r"))
 	if len(b) == 0 {

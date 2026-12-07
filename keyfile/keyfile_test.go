@@ -242,3 +242,27 @@ func TestCreateAndUpdateContracts(t *testing.T) {
 		t.Errorf("List = %+v, %v", keys, err)
 	}
 }
+
+// TestSetRefusesExpiredContext: a deadline that passed before the write
+// leaves the file and the backup directory untouched.
+func TestSetRefusesExpiredContext(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "app.env")
+	writeFile(t, path, "KEY=old\n", 0o600)
+	tgt, err := target.Parse(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = Set(ctx, Request{Target: tgt, Key: "KEY", Value: secret.New("new")})
+	if err == nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("Set with an expired context: err = %v, want context.Canceled", err)
+	}
+	if got := readFile(t, path); got != "KEY=old\n" {
+		t.Errorf("file written after the deadline: %q", got)
+	}
+	if bak, _ := filepath.Glob(path + ".bak-keymaker-*"); len(bak) != 0 {
+		t.Errorf("backup written after the deadline: %v", bak)
+	}
+}

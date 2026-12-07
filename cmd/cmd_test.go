@@ -576,4 +576,10 @@ func TestRotkeyFlagsPointToReplacements(t *testing.T) {
 	if data, _ := os.ReadFile(path); string(data) != "KEY=old\n" {
 		t.Errorf("file changed: %q", data)
 	}
+	// A legacy flag before the subcommand still names its replacement:
+	// Cobra otherwise reports the token after it as an unknown command.
+	_, stderr, code := runCode(t, nil, "--dry-run", "keys", "update", "KEY", "-f", path)
+	if code != cmd.ExitUsage || !strings.Contains(stderr, "use --preview") {
+		t.Errorf("pre-subcommand --dry-run: exit %d stderr %q", code, stderr)
+	}
 }

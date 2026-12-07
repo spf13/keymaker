@@ -58,7 +58,7 @@ No keys subcommand ever prints a value.`,
 		),
 		// rotkey v0.1 spelled these "set" and "check"; point there.
 		SuggestFor: []string{"set", "check", "key", "rotate"},
-		Args:       cobra.NoArgs,
+		Args:       subcommandArgs,
 		RunE:       func(c *cobra.Command, _ []string) error { return c.Help() },
 		PersistentPreRunE: func(c *cobra.Command, args []string) error {
 			if err := c.Root().PersistentPreRunE(c, args); err != nil {
@@ -205,7 +205,7 @@ func runChange(c *cobra.Command, g *globals, file string, o *changeOpts, key str
 	progress := func(string) {}
 	if !g.json && !g.quiet && (g.verbose || (tgt.Remote() && isTerminal(stderr))) {
 		p := newPalette(stderr, g.noColor)
-		progress = func(s string) { fmt.Fprintf(stderr, "%s %s\n", p.dim("›"), s) }
+		progress = func(s string) { _, _ = fmt.Fprintf(stderr, "%s %s\n", p.dim("›"), s) }
 	}
 
 	val, err := readValue(c, g, src, key)
@@ -269,7 +269,7 @@ func readValue(c *cobra.Command, g *globals, src secret.Source, key string) (sec
 	ctx := c.Context()
 	switch src.Kind {
 	case secret.FromStdinPipe:
-		return secret.FromStdin(c.InOrStdin())
+		return secret.FromStdin(ctx, c.InOrStdin())
 	case secret.FromOnePassword:
 		return secret.FromOp(ctx, src.Ref)
 	case secret.FromRandom:
@@ -321,7 +321,7 @@ func reportChange(c *cobra.Command, g *globals, res keyfile.Result, o *changeOpt
 	}
 	p := newPalette(out, g.noColor)
 	line := func(sym, label, text string) {
-		fmt.Fprintf(out, "%s %-10s %s\n", sym, label, text)
+		_, _ = fmt.Fprintf(out, "%s %-10s %s\n", sym, label, text)
 	}
 	where := fmt.Sprintf("line %d of %s", res.Line, res.File)
 	switch res.Action {
@@ -362,7 +362,7 @@ func reportChange(c *cobra.Command, g *globals, res keyfile.Result, o *changeOpt
 		line(p.yellow("~"), "restart", res.Restart+" ("+state+")")
 	}
 	if res.Preview {
-		fmt.Fprintln(c.ErrOrStderr(), "Preview only: nothing was written. Run again without --preview to apply.")
+		_, _ = fmt.Fprintln(c.ErrOrStderr(), "Preview only: nothing was written. Run again without --preview to apply.")
 	}
 	return nil
 }
@@ -429,7 +429,7 @@ prints the value. A missing key exits 4; an empty one exits 0 and says so.`,
 				backup = res.Backup + " (" + same + ")"
 			}
 			w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-			fmt.Fprintf(w, "key\t%s\nfile\t%s\nline\t%d\nvalue\t%s\nmode\t%s\nbackup\t%s\n",
+			_, _ = fmt.Fprintf(w, "key\t%s\nfile\t%s\nline\t%d\nvalue\t%s\nmode\t%s\nbackup\t%s\n",
 				res.Key, res.File, res.Line, value, octal(res.Mode), backup)
 			return w.Flush()
 		}),
@@ -458,7 +458,7 @@ one tab-separated record per line with no header (key, line, set|empty).`,
 			"Agent",
 			"keymaker keys list -f .env --json | jq -r '.[] | select(.empty) | .key'",
 		),
-		Args: cobra.NoArgs,
+		Args: leafArgs,
 		RunE: markRan(func(c *cobra.Command, _ []string) error {
 			tgt, err := target.Parse(*file)
 			if err != nil {
@@ -492,25 +492,25 @@ func printKeys(out io.Writer, g *globals, file string, keys []confedit.Key, plai
 	}
 	if plain {
 		for _, k := range keys {
-			fmt.Fprintf(out, "%s\t%d\t%s\n", k.Name, k.Line, state(k))
+			_, _ = fmt.Fprintf(out, "%s\t%d\t%s\n", k.Name, k.Line, state(k))
 		}
 		return nil
 	}
 	if len(keys) == 0 {
 		if !g.quiet {
-			fmt.Fprintf(out, "No keys in %s.\n", file)
+			_, _ = fmt.Fprintf(out, "No keys in %s.\n", file)
 		}
 		return nil
 	}
 	p := newPalette(out, g.noColor)
 	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "KEY\tLINE\tVALUE")
+	_, _ = fmt.Fprintln(w, "KEY\tLINE\tVALUE")
 	for _, k := range keys {
 		s := p.green("✓") + " set"
 		if k.Empty {
 			s = p.yellow("✗") + " empty"
 		}
-		fmt.Fprintf(w, "%s\t%d\t%s\n", k.Name, k.Line, s)
+		_, _ = fmt.Fprintf(w, "%s\t%d\t%s\n", k.Name, k.Line, s)
 	}
 	return w.Flush()
 }

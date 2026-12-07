@@ -64,9 +64,9 @@ func writeError(w io.Writer, e *Error, asJSON bool, p palette) {
 		}{e})
 		return
 	}
-	fmt.Fprintf(w, "%s %s\n", p.red("Error:"), e.Message)
+	_, _ = fmt.Fprintf(w, "%s %s\n", p.red("Error:"), e.Message)
 	if e.Run != "" {
-		fmt.Fprintf(w, "%s %s\n", p.dim("Run:"), e.Run)
+		_, _ = fmt.Fprintf(w, "%s %s\n", p.dim("Run:"), e.Run)
 	}
 }
 

@@ -75,7 +75,7 @@ func runShim() int {
 	case "pbcopy", "wl-copy", "xclip", "clip":
 		return shimClip()
 	}
-	fmt.Fprintf(os.Stderr, "keymaker test shim %q: unexpected invocation\n", base)
+	_, _ = fmt.Fprintf(os.Stderr, "keymaker test shim %q: unexpected invocation\n", base)
 	return 70
 }
 
@@ -90,7 +90,7 @@ func logShimCall(kind string, argv []string) {
 	if err != nil {
 		return
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	_ = json.NewEncoder(f).Encode(call)
 }
 
@@ -120,10 +120,10 @@ func shimSSH(argv []string) int {
 	}
 	switch os.Getenv(envSSHFail) {
 	case "auth":
-		fmt.Fprintln(os.Stderr, "user@fakehost: Permission denied (publickey).")
+		_, _ = fmt.Fprintln(os.Stderr, "user@fakehost: Permission denied (publickey).")
 		return 255
 	case "unreachable":
-		fmt.Fprintln(os.Stderr, "ssh: connect to host fakehost port 22: Connection refused")
+		_, _ = fmt.Fprintln(os.Stderr, "ssh: connect to host fakehost port 22: Connection refused")
 		return 255
 	}
 	remote := argv[len(argv)-1]
@@ -133,7 +133,7 @@ func shimSSH(argv []string) int {
 		// and always exits 0.
 		name := unshQuote(strings.TrimSuffix(strings.TrimPrefix(remote, "if [ -e "), " ]; then echo y; fi"))
 		if _, err := os.Stat(remoteToLocal(name)); err == nil {
-			fmt.Fprintln(os.Stdout, "y")
+			_, _ = fmt.Fprintln(os.Stdout, "y")
 		}
 		return 0
 	case strings.HasPrefix(remote, "cat -- "):
@@ -143,11 +143,11 @@ func shimSSH(argv []string) int {
 			// Speak POSIX cat's own words, which keymaker classifies.
 			switch {
 			case os.IsNotExist(err):
-				fmt.Fprintf(os.Stderr, "cat: %s: No such file or directory\n", name)
+				_, _ = fmt.Fprintf(os.Stderr, "cat: %s: No such file or directory\n", name)
 			case os.IsPermission(err):
-				fmt.Fprintf(os.Stderr, "cat: %s: Permission denied\n", name)
+				_, _ = fmt.Fprintf(os.Stderr, "cat: %s: Permission denied\n", name)
 			default:
-				fmt.Fprintln(os.Stderr, "cat:", err)
+				_, _ = fmt.Fprintln(os.Stderr, "cat:", err)
 			}
 			return 1
 		}
@@ -162,11 +162,11 @@ func shimSSH(argv []string) int {
 		}
 		f, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "backup:", err)
+			_, _ = fmt.Fprintln(os.Stderr, "backup:", err)
 			return 1
 		}
 		if _, err := f.Write(data); err != nil {
-			f.Close()
+			_ = f.Close()
 			return 1
 		}
 		return exitOnErr(f.Close())
@@ -204,11 +204,11 @@ func shimSSH(argv []string) int {
 		target := remoteToLocal(unshQuote(m[1]))
 		f, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "write:", err)
+			_, _ = fmt.Fprintln(os.Stderr, "write:", err)
 			return 1
 		}
 		if _, err := f.Write(data); err != nil {
-			f.Close()
+			_ = f.Close()
 			return 1
 		}
 		if err := f.Close(); err != nil {
@@ -232,7 +232,7 @@ func shimSSH(argv []string) int {
 		if err != nil {
 			return 1
 		}
-		fmt.Fprintf(os.Stdout, "%o\n", fi.Mode().Perm())
+		_, _ = fmt.Fprintf(os.Stdout, "%o\n", fi.Mode().Perm())
 		return 0
 
 	case strings.HasPrefix(remote, "ls -1d -- "):
@@ -245,28 +245,28 @@ func shimSSH(argv []string) int {
 		base := filepath.Base(pattern)
 		for _, e := range entries {
 			if strings.HasPrefix(e.Name(), base) {
-				fmt.Fprintln(os.Stdout, localToRemote(filepath.Join(filepath.Dir(remoteToLocal(pattern)), e.Name())))
+				_, _ = fmt.Fprintln(os.Stdout, localToRemote(filepath.Join(filepath.Dir(remoteToLocal(pattern)), e.Name())))
 			}
 		}
 		return 0
 
 	case strings.HasPrefix(remote, "systemctl restart "):
-		fmt.Fprintln(os.Stdout, "active")
+		_, _ = fmt.Fprintln(os.Stdout, "active")
 		return 0
 	}
-	fmt.Fprintf(os.Stderr, "keymaker ssh shim: unknown command %q\n", remote)
+	_, _ = fmt.Fprintf(os.Stderr, "keymaker ssh shim: unknown command %q\n", remote)
 	return 64
 }
 
 func shimOp(argv []string) int {
 	switch {
 	case len(argv) == 2 && argv[0] == "read":
-		fmt.Fprintln(os.Stdout, os.Getenv(envOpValue))
+		_, _ = fmt.Fprintln(os.Stdout, os.Getenv(envOpValue))
 		return 0
 	case len(argv) >= 2 && argv[0] == "item" && argv[1] == "get":
 		data, err := os.ReadFile(os.Getenv(envOpItem))
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "op item get:", err)
+			_, _ = fmt.Fprintln(os.Stderr, "op item get:", err)
 			return 1
 		}
 		_, _ = os.Stdout.Write(data)
@@ -278,7 +278,7 @@ func shimOp(argv []string) int {
 		}
 		return exitOnErr(os.WriteFile(os.Getenv(envOpEditOut), data, 0o600))
 	}
-	fmt.Fprintf(os.Stderr, "keymaker op shim: unknown invocation %q\n", argv)
+	_, _ = fmt.Fprintf(os.Stderr, "keymaker op shim: unknown invocation %q\n", argv)
 	return 64
 }
 
@@ -292,7 +292,7 @@ func shimClip() int {
 		return 1
 	}
 	if _, err := f.Write(data); err != nil {
-		f.Close()
+		_ = f.Close()
 		return 1
 	}
 	return exitOnErr(f.Close())
@@ -300,7 +300,7 @@ func shimClip() int {
 
 func exitOnErr(err error) int {
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		_, _ = fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 	return 0

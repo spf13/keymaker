@@ -19,15 +19,17 @@ keymaker keys describe API_KEY --json | jq -e .non_empty
 ## Install
 
 ```
-go install github.com/spf13/keymaker@v0.2.0
+go install github.com/spf13/keymaker@v0.3.0
 ```
 
 or from a checkout: `make build` (writes `./keymaker`). Release archives
-for Linux, macOS and Windows (amd64, arm64) with `checksums.txt` are
-attached to each GitHub release.
+for Linux, macOS and Windows (amd64, arm64), with `checksums.txt`, are
+attached to each GitHub release and contain the binary, README and LICENSE.
 
 The local side runs on macOS, Linux and Windows. Remote targets must be
-POSIX hosts reachable with the system `ssh` (key-based, `BatchMode`).
+POSIX hosts reachable with the system `ssh` (key-based, `BatchMode`);
+Windows remotes are not supported. The 1Password CLI is optional and only
+needed for `op://` sources (`--from`, `--save`).
 
 ## Commands
 
@@ -161,11 +163,11 @@ line; `--limit N` keeps the newest N.
 | Flag | |
 |---|---|
 | `--json` | JSON on stdout; JSON errors on stderr |
-| `-q, --quiet` | nothing on success except `--json` output |
+| `-q, --quiet` | silence progress and human reports; data and `--json` output still print |
 | `-v, --verbose` | each step on stderr (wins over `-q`) |
 | `--no-color` | no ANSI color (also `NO_COLOR`, `TERM=dumb`; color is off whenever the stream is not a terminal, and never the only signal) |
 | `--no-input` | never prompt (also `CI=true`) |
-| `--timeout D` | give up after D (`30s`, `5m`); includes prompt time; default none |
+| `--timeout D` | give up after D (`30s`, `5m`); bounds the hidden prompt and the `--from -` stdin read, and nothing is written after it; default none |
 | `--debug` | stack trace on internal errors |
 
 ### Environment
@@ -189,7 +191,7 @@ local files only). No telemetry, no update checks.
 
 ### Migrating from rotkey v0.1
 
-| rotkey v0.1 | keymaker v0.2 |
+| rotkey v0.1 | keymaker |
 |---|---|
 | `rotkey set FILE KEY` | `keymaker keys update KEY -f FILE` |
 | `rotkey set FILE KEY --add` | `keymaker keys create KEY -f FILE` |
@@ -271,6 +273,14 @@ transcripts on the machines it runs on. It cannot protect against:
   gives you; keymaker adds nothing.
 - **Windows remotes.** Out of scope: remote targets must be POSIX hosts.
 
+## License
+
+keymaker is licensed under the [Mozilla Public License 2.0](LICENSE)
+(MPL-2.0). You may use, modify and distribute it, including in closed
+source products; changes to MPL-covered files must be published under the
+same license. The MPL is file-level copyleft, so separate files you add are
+yours to license as you wish.
+
 ## Development
 
 ```
@@ -280,6 +290,6 @@ make vet
 make cross     # linux/darwin/windows × amd64/arm64 cross-builds
 ```
 
-CI runs the tests on Ubuntu, macOS and Windows and cross-builds all six
-targets. Tagging `v*` publishes release archives and `checksums.txt` with
+CI runs the tests on Ubuntu, macOS and Windows, cross-builds all six
+targets, and runs `golangci-lint`. Tagging `v*` publishes release archives and `checksums.txt` with
 GoReleaser.

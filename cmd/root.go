@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 )
 
 // version is stamped at release time with -ldflags.
@@ -84,7 +85,7 @@ file over pipes only. Every change backs the file up first.`,
 	pf.BoolVar(&g.json, "json", false, "print JSON on stdout (errors as JSON on stderr)")
 	pf.BoolVar(&g.noColor, "no-color", false, "disable color (also NO_COLOR=1 or TERM=dumb)")
 	pf.BoolVar(&g.noInput, "no-input", false, "never prompt; fail with exit 2 instead (also CI=true)")
-	pf.BoolVarP(&g.quiet, "quiet", "q", false, "print nothing on success except --json output")
+	pf.BoolVarP(&g.quiet, "quiet", "q", false, "silence progress and reports; data and --json output still print")
 	pf.BoolVarP(&g.verbose, "verbose", "v", false, "print each step on stderr (wins over --quiet)")
 	pf.BoolVar(&g.debug, "debug", false, "print stack traces for internal errors")
 	pf.DurationVar(&g.timeout, "timeout", 0, "give up after this long, e.g. 30s or 5m (0 = no limit; includes prompt time)")
@@ -112,14 +113,51 @@ file over pipes only. Every change backs the file up first.`,
 			return
 		}
 		if g.terseHelp {
-			fmt.Fprint(out, c.UsageString())
-			fmt.Fprintf(out, "\nRun '%s --help' for examples and details.\n", c.CommandPath())
+			writeTerseHelp(c, out)
+			_, _ = fmt.Fprintf(out, "\nRun '%s --help' for examples and details.\n", c.CommandPath())
 			return
 		}
 		defaultHelp(c, args)
-		fmt.Fprintf(out, "\nDocs: %s\n", docsURL(c))
+		_, _ = fmt.Fprintf(out, "\nDocs: %s\n", docsURL(c))
 	})
 	return g, root
+}
+
+// writeTerseHelp answers "how do I call this" for -h: the usage line and flag
+// names only. --help adds descriptions, examples and the docs link.
+func writeTerseHelp(c *cobra.Command, out io.Writer) {
+	_, _ = fmt.Fprintf(out, "Usage:\n  %s\n", c.UseLine())
+	inherited := map[string]bool{}
+	c.InheritedFlags().VisitAll(func(f *pflag.Flag) { inherited[f.Name] = true })
+	var local []string
+	c.Flags().VisitAll(func(f *pflag.Flag) {
+		if !f.Hidden && !inherited[f.Name] {
+			local = append(local, flagLabel(f))
+		}
+	})
+	if len(local) > 0 {
+		_, _ = fmt.Fprintf(out, "\nFlags: %s\n", strings.Join(local, ", "))
+	}
+	if names := flagNames(c.InheritedFlags()); len(names) > 0 {
+		_, _ = fmt.Fprintf(out, "Global flags: %s\n", strings.Join(names, ", "))
+	}
+}
+
+func flagNames(flags *pflag.FlagSet) []string {
+	var names []string
+	flags.VisitAll(func(f *pflag.Flag) {
+		if !f.Hidden {
+			names = append(names, flagLabel(f))
+		}
+	})
+	return names
+}
+
+func flagLabel(f *pflag.Flag) string {
+	if f.Shorthand != "" {
+		return "-" + f.Shorthand + ", --" + f.Name
+	}
+	return "--" + f.Name
 }
 
 // Run executes keymaker with args and returns the process exit code. It is
@@ -144,7 +182,7 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 			}
 			writeError(stderr, e, g.json || hasFlag(args, "--json"), newPalette(stderr, g.noColor))
 			if g.debug {
-				fmt.Fprintf(stderr, "%s\n", debug.Stack())
+				_, _ = fmt.Fprintf(stderr, "%s\n", debug.Stack())
 			}
 			code = e.ExitCode
 		}
@@ -168,6 +206,8 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 			e = classify(ran, causeOf(ctx, err))
 		} else if ranCommand(ran) {
 			e = classify(ran, err)
+		} else if name, hint, found := legacyFlag(args); found {
+			e = usageError(ran, fmt.Errorf("unknown flag: --%s; use %s", name, hint))
 		} else {
 			e = usageError(ran, err)
 		}
@@ -264,7 +304,7 @@ func examples(pairs ...string) string {
 		if i > 0 {
 			b.WriteString("\n\n")
 		}
-		fmt.Fprintf(&b, "  # %s\n  %s", pairs[i], pairs[i+1])
+		_, _ = fmt.Fprintf(&b, "  # %s\n  %s", pairs[i], pairs[i+1])
 	}
 	return b.String()
 }
@@ -287,7 +327,7 @@ func newVersionCmd(g *globals) *cobra.Command {
 			"Agent: version, commit and platform as JSON",
 			"keymaker version --json | jq -r .version",
 		),
-		Args: cobra.NoArgs,
+		Args: leafArgs,
 		RunE: markRan(func(c *cobra.Command, _ []string) error {
 			info := versionInfo{Version: versionString(), Go: runtime.Version(), OS: runtime.GOOS, Arch: runtime.GOARCH}
 			if bi, ok := debug.ReadBuildInfo(); ok {
@@ -300,7 +340,7 @@ func newVersionCmd(g *globals) *cobra.Command {
 			if g.json {
 				return writeJSON(c.OutOrStdout(), info)
 			}
-			fmt.Fprintf(c.OutOrStdout(), "keymaker %s\n", info.Version)
+			_, _ = fmt.Fprintf(c.OutOrStdout(), "keymaker %s\n", info.Version)
 			return nil
 		}),
 	}

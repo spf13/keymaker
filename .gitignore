@@ -3,3 +3,4 @@
 dist/
 # roborev snapshots
 /.roborev/
+/rotkey

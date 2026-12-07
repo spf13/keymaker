@@ -487,7 +487,7 @@ func lineNumbers(at []int) string {
 		if i > 0 {
 			b.WriteString(", ")
 		}
-		fmt.Fprintf(&b, "%d", n+1)
+		_, _ = fmt.Fprintf(&b, "%d", n+1)
 	}
 	return b.String()
 }

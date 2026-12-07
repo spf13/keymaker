@@ -94,7 +94,7 @@ func TestFromStdin(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			v, err := FromStdin(strings.NewReader(tt.in))
+			v, err := FromStdin(t.Context(), strings.NewReader(tt.in))
 			if tt.err {
 				if err == nil {
 					t.Fatalf("FromStdin(%q) = %q, want error", tt.in, v.Bytes())
@@ -116,7 +116,7 @@ func TestPromptRefusesWithoutTerminal(t *testing.T) {
 	if err != nil {
 		t.Skipf("cannot open a non-terminal file: %v", err)
 	}
-	defer devNull.Close()
+	defer func() { _ = devNull.Close() }()
 	if _, err := Prompt(context.Background(), "KEY", devNull, nil); err == nil {
 		t.Fatal("Prompt on a non-terminal succeeded, want refusal")
 	}

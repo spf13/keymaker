@@ -22,7 +22,7 @@ Backups are never pruned automatically.`,
 			"Agent: the newest backup of a remote file",
 			"keymaker backups list -f web01:/etc/app.env --limit 1 --json",
 		),
-		Args: cobra.NoArgs,
+		Args: subcommandArgs,
 		RunE: func(c *cobra.Command, _ []string) error { return c.Help() },
 		PersistentPreRunE: func(c *cobra.Command, args []string) error {
 			if err := c.Root().PersistentPreRunE(c, args); err != nil {
@@ -48,7 +48,7 @@ never printed: they hold the old secret.`,
 			"Agent",
 			"keymaker backups list -f .env --json | jq -r '.[-1].path'",
 		),
-		Args: cobra.NoArgs,
+		Args: leafArgs,
 		RunE: markRan(func(c *cobra.Command, _ []string) error {
 			tgt, err := target.Parse(file)
 			if err != nil {
@@ -76,11 +76,11 @@ never printed: they hold the old secret.`,
 				return writeJSON(out, list)
 			}
 			if len(paths) == 0 && isTerminal(out) && !g.quiet {
-				fmt.Fprintf(out, "No backups of %s.\n", tgt)
+				_, _ = fmt.Fprintf(out, "No backups of %s.\n", tgt)
 				return nil
 			}
 			for _, p := range paths {
-				fmt.Fprintln(out, p)
+				_, _ = fmt.Fprintln(out, p)
 			}
 			return nil
 		}),

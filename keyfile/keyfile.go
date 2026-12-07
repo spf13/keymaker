@@ -78,6 +78,9 @@ func Set(ctx context.Context, req Request) (Result, error) {
 	if err := confedit.ValidateKey(req.Key); err != nil {
 		return res, err
 	}
+	if err := ctx.Err(); err != nil {
+		return res, fmt.Errorf("gave up after --timeout: %w", context.Cause(ctx))
+	}
 	req.progress("reading %s", res.File)
 	cur, err := req.Target.Read(ctx)
 	if err != nil {
@@ -124,12 +127,20 @@ func Set(ctx context.Context, req Request) (Result, error) {
 		// name would not match the one a later real run uses.
 		return res, nil
 	}
+	// A deadline that passed while the file and value were being read must
+	// not turn into a write, a backup, or a restart after it.
+	if err := ctx.Err(); err != nil {
+		return res, fmt.Errorf("gave up after --timeout: %w", context.Cause(ctx))
+	}
 	req.progress("backing up %s", res.File)
 	bak, err := req.Target.Backup(ctx, cur.Data)
 	if err != nil {
 		return res, err
 	}
 	res.Backup = bak
+	if err := ctx.Err(); err != nil {
+		return res, fmt.Errorf("gave up after --timeout: %w (backup kept at %s)", context.Cause(ctx), bak)
+	}
 	req.progress("writing %s", res.File)
 	if err := req.Target.Write(ctx, doc.Bytes(), mode); err != nil {
 		return res, fmt.Errorf("%w (backup kept at %s)", err, bak)

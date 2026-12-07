@@ -94,7 +94,7 @@ func TestPromptHiddenOnPty(t *testing.T) {
 		_ = child.Process.Kill()
 		t.Fatal("set on a pty hung")
 	}
-	master.Close()
+	_ = master.Close()
 	<-done
 
 	if got := out.String(); strings.Contains(got, sentinel) {
@@ -123,8 +123,8 @@ func TestPromptCtrlC(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer master.Close()
-	defer slave.Close()
+	defer func() { _ = master.Close() }()
+	defer func() { _ = slave.Close() }()
 	before, err := term.GetState(int(slave.Fd()))
 	if err != nil {
 		t.Fatal(err)
@@ -155,7 +155,8 @@ func TestPromptCtrlC(t *testing.T) {
 	waited := make(chan error, 1)
 	go func() { waited <- child.Wait() }()
 	select {
-	case <-waited:
+	case err := <-waited:
+		_ = err
 	case <-time.After(10 * time.Second):
 		_ = child.Process.Kill()
 		t.Fatalf("Ctrl+C did not stop the prompt; output: %q", out.String())

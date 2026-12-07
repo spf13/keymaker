@@ -54,6 +54,29 @@ func usageError(c *cobra.Command, err error) *Error {
 	}
 }
 
+// subcommandArgs is cobra.NoArgs for a command that has subcommands: a stray
+// argument is a mistyped subcommand, so name the closest one.
+func subcommandArgs(c *cobra.Command, args []string) error {
+	if len(args) == 0 {
+		return nil
+	}
+	msg := fmt.Sprintf("unknown command %q for %q", args[0], c.CommandPath())
+	if suggestions := c.SuggestionsFor(args[0]); len(suggestions) > 0 {
+		msg += "\n\nDid you mean this?\n\t" + strings.Join(suggestions, "\n\t")
+	}
+	return errors.New(msg)
+}
+
+// leafArgs rejects arguments on a command that takes none. Unlike
+// cobra.NoArgs it says "argument", not "command": a leaf has no
+// subcommands, so an extra word is an extra argument.
+func leafArgs(c *cobra.Command, args []string) error {
+	if len(args) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%s takes no arguments, got %q", c.CommandPath(), args[0])
+}
+
 // classify turns any error into an *Error. c is the command that ran; it
 // supplies the command path and the --file value for next-step hints.
 func classify(c *cobra.Command, err error) *Error {
@@ -73,6 +96,9 @@ func classify(c *cobra.Command, err error) *Error {
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
 		e.Code, e.Retryable = "TIMEOUT", true
+		if e.Message == context.DeadlineExceeded.Error() {
+			e.Message = "gave up after --timeout"
+		}
 		e.Run = "rerun with a longer --timeout, e.g. --timeout 5m"
 
 	// Usage: the invocation itself is wrong.
@@ -108,7 +134,13 @@ func classify(c *cobra.Command, err error) *Error {
 		e.Run = "check the reference with: op item get ITEM --vault VAULT; create the field first if it is missing"
 	case errors.Is(err, fs.ErrNotExist):
 		e.Code, e.ExitCode = "FILE_NOT_FOUND", ExitNotFound
-		e.Run = fmt.Sprintf("check the path; keymaker edits existing files only (create one with: touch %s)", file)
+		if file == "-" {
+			// stdin is the secret channel, so it can never be the file
+			// keymaker edits; the touch hint would be nonsense.
+			e.Run = `"-" is stdin, not a file: pass --from - for the value and -f <path> for the file to edit`
+		} else {
+			e.Run = fmt.Sprintf("check the path; keymaker edits existing files only (create one with: touch %s)", file)
+		}
 
 	// Conflict or precondition.
 	case errors.Is(err, confedit.ErrKeyExists):
@@ -179,6 +211,26 @@ var renamedFlags = map[string]string{
 	"add":       "the create verb: keymaker keys create KEY",
 	"force":     "nothing: keymaker never needs force; see --preview",
 	"overwrite": "the update verb: keymaker keys update KEY",
+}
+
+// legacyFlag scans argv for a flag keymaker renamed. It runs after a failed
+// parse, because a legacy flag before the subcommand makes Cobra misread the
+// token after it as an unknown command, so flagError never sees the flag.
+func legacyFlag(args []string) (name, hint string, ok bool) {
+	for _, a := range args {
+		if a == "--" {
+			return "", "", false
+		}
+		rest, isFlag := strings.CutPrefix(a, "--")
+		if !isFlag || rest == "" {
+			continue
+		}
+		name, _, _ = strings.Cut(rest, "=")
+		if hint, ok := renamedFlags[name]; ok {
+			return name, hint, true
+		}
+	}
+	return "", "", false
 }
 
 // flagError rewrites pflag's parse errors as usage errors with a suggestion.

@@ -46,7 +46,7 @@ func (v *Value) Zero() {
 
 func (v Value) String() string                     { return redacted }
 func (v Value) GoString() string                   { return redacted }
-func (v Value) Format(s fmt.State, _ rune)         { io.WriteString(s, redacted) }
+func (v Value) Format(s fmt.State, _ rune)         { _, _ = io.WriteString(s, redacted) }
 func (v Value) MarshalJSON() ([]byte, error)       { return []byte(`"` + redacted + `"`), nil }
 func (v Value) WriteTo(w io.Writer) (int64, error) { n, err := w.Write(v.b); return int64(n), err }
 
