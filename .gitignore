@@ -1,0 +1,5 @@
+/bin/
+/rotkey
+dist/
+# roborev snapshots
+/.roborev/
