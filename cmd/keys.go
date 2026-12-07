@@ -236,7 +236,9 @@ func runChange(c *cobra.Command, g *globals, file string, o *changeOpts, key str
 		}
 		if res.Action == keyfile.Unchanged {
 			// The file already holds this value: nothing is written,
-			// so the sinks are not written either.
+			// so the sinks are not written either. This was a real run,
+			// not a plan: clear the probe pass's preview marker.
+			res.Preview = false
 			return reportChange(c, g, res, o)
 		}
 	}

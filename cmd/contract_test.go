@@ -486,7 +486,7 @@ func TestUnchangedSkipsSinks(t *testing.T) {
 		t.Fatalf("exit %d", code)
 	}
 	var res map[string]any
-	if err := json.Unmarshal([]byte(stdout), &res); err != nil || res["action"] != "unchanged" || res["clipboard"] != false {
+	if err := json.Unmarshal([]byte(stdout), &res); err != nil || res["action"] != "unchanged" || res["clipboard"] != false || res["preview"] != false {
 		t.Errorf("json = %v (%v)", res, err)
 	}
 	for _, f := range []string{clipOut, editOut} {
