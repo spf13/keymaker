@@ -184,6 +184,12 @@ func TestStreamsAreTyped(t *testing.T) {
 			t.Errorf("code %d stdout %q stderr %q", code, stdout, stderr)
 		}
 	})
+	t.Run("--quiet: data still prints", func(t *testing.T) {
+		stdout, stderr, code := runCode(t, nil, "keys", "list", "-f", path, "-q")
+		if code != 0 || stderr != "" || !strings.HasPrefix(stdout, "KEY\t1\tset\n") {
+			t.Errorf("code %d stdout %q stderr %q", code, stdout, stderr)
+		}
+	})
 	t.Run("piped list: tab-separated records, no header", func(t *testing.T) {
 		stdout, _, _ := runCode(t, nil, "keys", "list", "-f", path)
 		if stdout != "KEY\t1\tset\nB\t2\tempty\n" {

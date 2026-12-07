@@ -6,6 +6,7 @@ package keyfile
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 
@@ -65,6 +66,16 @@ type Result struct {
 // Changed reports whether the file's bytes change.
 func (r Result) Changed() bool { return r.Action != Unchanged }
 
+// stopCause reports a canceled context in the user's terms: a deadline is
+// --timeout, while a plain cancel (a signal, or a library caller) is not.
+func stopCause(ctx context.Context) error {
+	cause := context.Cause(ctx)
+	if errors.Is(cause, context.DeadlineExceeded) {
+		return fmt.Errorf("gave up after --timeout: %w", cause)
+	}
+	return fmt.Errorf("stopped: %w", cause)
+}
+
 func (req Request) progress(format string, args ...any) {
 	if req.Progress != nil {
 		req.Progress(fmt.Sprintf(format, args...))
@@ -79,7 +90,7 @@ func Set(ctx context.Context, req Request) (Result, error) {
 		return res, err
 	}
 	if err := ctx.Err(); err != nil {
-		return res, fmt.Errorf("gave up after --timeout: %w", context.Cause(ctx))
+		return res, stopCause(ctx)
 	}
 	req.progress("reading %s", res.File)
 	cur, err := req.Target.Read(ctx)
@@ -130,7 +141,7 @@ func Set(ctx context.Context, req Request) (Result, error) {
 	// A deadline that passed while the file and value were being read must
 	// not turn into a write, a backup, or a restart after it.
 	if err := ctx.Err(); err != nil {
-		return res, fmt.Errorf("gave up after --timeout: %w", context.Cause(ctx))
+		return res, stopCause(ctx)
 	}
 	req.progress("backing up %s", res.File)
 	bak, err := req.Target.Backup(ctx, cur.Data)
@@ -139,7 +150,7 @@ func Set(ctx context.Context, req Request) (Result, error) {
 	}
 	res.Backup = bak
 	if err := ctx.Err(); err != nil {
-		return res, fmt.Errorf("gave up after --timeout: %w (backup kept at %s)", context.Cause(ctx), bak)
+		return res, fmt.Errorf("%w (backup kept at %s)", stopCause(ctx), bak)
 	}
 	req.progress("writing %s", res.File)
 	if err := req.Target.Write(ctx, doc.Bytes(), mode); err != nil {
