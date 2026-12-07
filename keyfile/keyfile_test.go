@@ -266,3 +266,31 @@ func TestSetRefusesExpiredContext(t *testing.T) {
 		t.Errorf("backup written after the deadline: %v", bak)
 	}
 }
+
+// TestStopCauseWording pins the user-visible difference between a timeout and
+// a cancel: the same Set call says "gave up after --timeout" only when a
+// deadline is what stopped it.
+func TestStopCauseWording(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "app.env")
+	writeFile(t, path, "KEY=old\n", 0o600)
+	tgt, err := target.Parse(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	deadline, cancelDeadline := context.WithCancelCause(context.Background())
+	cancelDeadline(context.DeadlineExceeded)
+	defer cancelDeadline(nil)
+	_, err = Set(deadline, Request{Target: tgt, Key: "KEY", Value: secret.New("new")})
+	if err == nil || !strings.Contains(err.Error(), "gave up after --timeout") || strings.Contains(err.Error(), "stopped:") {
+		t.Errorf("deadline error = %v, want the --timeout wording", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = Set(ctx, Request{Target: tgt, Key: "KEY", Value: secret.New("new")})
+	if err == nil || !strings.Contains(err.Error(), "stopped:") || strings.Contains(err.Error(), "gave up after --timeout") {
+		t.Errorf("cancel error = %v, want the stopped wording", err)
+	}
+}
