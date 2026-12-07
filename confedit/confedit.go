@@ -158,7 +158,7 @@ func parseLine(text string) (a assign, ok bool, err error) {
 		}
 		// An unquoted Environment= line splits on whitespace into several
 		// assignments; rotkey only rewrites lines with exactly one.
-		if strings.ContainsAny(rest, " \t") {
+		if strings.ContainsAny(strings.TrimRight(rest, " \t"), " \t") {
 			return a, false, errors.New("Environment= line with several assignments is not supported")
 		}
 		k, kok, kerr := splitKV(rest)
@@ -254,12 +254,10 @@ func closingQuote(s string, q byte) int {
 	return -1
 }
 
-// commentStart finds a '#' that starts an inline comment: at the start of
-// the value region or preceded by whitespace.
+// commentStart finds a '#' that starts an inline comment: one preceded by
+// whitespace. A '#' at the very start of the value region is part of the
+// value, so render and parse agree on files rotkey itself wrote.
 func commentStart(s string) int {
-	if strings.HasPrefix(s, "#") {
-		return 0
-	}
 	for i := 1; i < len(s); i++ {
 		if s[i] == '#' && (s[i-1] == ' ' || s[i-1] == '\t') {
 			return i

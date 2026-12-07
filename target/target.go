@@ -257,7 +257,7 @@ func (t Target) Backup(ctx context.Context, data []byte) (string, error) {
 		if t.Remote() {
 			// Existence is checked with a machine-readable test rather than
 			// parsed shell error text, which differs per remote shell.
-			out, err := t.ssh(ctx, "[ -e "+shQuote(name)+" ] && echo y")
+			out, err := t.ssh(ctx, "if [ -e "+shQuote(name)+" ]; then echo y; fi")
 			if err != nil {
 				return "", fmt.Errorf("checking backup name %s: %w", name, err)
 			}
@@ -361,7 +361,15 @@ func (t Target) sshStdin(ctx context.Context, remote string, data []byte) ([]byt
 // they reach an error message: a chatty remote must not be able to echo the
 // secret back through rotkey's own output.
 func scrubRemoteDiag(stderr, data []byte) string {
-	return strings.TrimSpace(secret.Scrub(stderr, secret.New(string(data))))
+	// The whole piped file, then each line of it, so a remote that echoes
+	// back only a fragment (say the KEY=value line) is covered too.
+	s := secret.Scrub(stderr, secret.New(string(data)))
+	for _, line := range strings.Split(string(data), "\n") {
+		if line != "" {
+			s = strings.ReplaceAll(s, line, "[redacted]")
+		}
+	}
+	return strings.TrimSpace(s)
 }
 
 // shQuote single-quotes s for a POSIX shell.

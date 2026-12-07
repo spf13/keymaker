@@ -1,6 +1,7 @@
 package cmd_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -114,8 +115,10 @@ func shimSSH(argv []string) int {
 	}
 	remote := argv[len(argv)-1]
 	switch {
-	case strings.HasPrefix(remote, "[ -e ") && strings.HasSuffix(remote, " ] && echo y"):
-		name := unshQuote(strings.TrimSuffix(strings.TrimPrefix(remote, "[ -e "), " ] && echo y"))
+	case strings.HasPrefix(remote, "if [ -e ") && strings.HasSuffix(remote, " ]; then echo y; fi"):
+		// Mirrors a real remote shell: prints y only when the file exists,
+		// and always exits 0.
+		name := unshQuote(strings.TrimSuffix(strings.TrimPrefix(remote, "if [ -e "), " ]; then echo y; fi"))
 		if _, err := os.Stat(remoteToLocal(name)); err == nil {
 			fmt.Fprintln(os.Stdout, "y")
 		}
@@ -146,11 +149,21 @@ func shimSSH(argv []string) int {
 		}
 		return exitOnErr(f.Close())
 
-	case strings.HasPrefix(remote, "cat > ") && os.Getenv("ROTKEY_TEST_ECHO_STDERR") != "":
+	case strings.HasPrefix(remote, "cat > ") && os.Getenv("ROTKEY_TEST_ECHO_STDERR") == "1":
 		// A misbehaving remote that echoes its stdin back on stderr: rotkey
 		// must scrub it before printing any error.
 		data, _ := io.ReadAll(os.Stdin)
 		_, _ = os.Stderr.Write(data)
+		return 1
+
+	case strings.HasPrefix(remote, "cat > ") && os.Getenv("ROTKEY_TEST_ECHO_STDERR") == "line":
+		// A remote that echoes only the line carrying the secret.
+		data, _ := io.ReadAll(os.Stdin)
+		for _, line := range bytes.Split(data, []byte("\n")) {
+			if bytes.HasPrefix(line, []byte("KEY=")) {
+				_, _ = os.Stderr.Write(line)
+			}
+		}
 		return 1
 
 	case strings.HasPrefix(remote, "cat > "):

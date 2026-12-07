@@ -324,6 +324,22 @@ func TestSentinelNeverPrinted(t *testing.T) {
 		assertNoSentinelInArgv(t, h)
 	})
 
+	t.Run("ssh failure scrubs a partial echo", func(t *testing.T) {
+		h := newHarness(t)
+		t.Setenv("ROTKEY_TEST_ECHO_STDERR", "line")
+		h.remoteFile(t, "/srv/app.env", "KEY=old\nOTHER=1\n", 0o600)
+		_, _, err := runCLI(t, bytes.NewBufferString(sentinel+"\n"), "set", "fakehost:/srv/app.env", "KEY", "--stdin")
+		if err == nil {
+			t.Fatal("set succeeded against a failing remote")
+		}
+		if strings.Contains(err.Error(), sentinel) {
+			t.Errorf("error message leaked the partially echoed value: %q", err)
+		}
+		if !strings.Contains(err.Error(), "[redacted]") {
+			t.Errorf("error message does not show the scrubbed value: %q", err)
+		}
+	})
+
 	t.Run("remote path with spaces and quotes", func(t *testing.T) {
 		h := newHarness(t)
 		h.remoteFile(t, "/srv/my app's.env", "KEY=old\n", 0o600)
