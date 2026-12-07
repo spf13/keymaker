@@ -348,7 +348,11 @@ func TestPreviewTouchesNothing(t *testing.T) {
 		t.Fatalf("exit %d: %s", code, stderr)
 	}
 	assertClean(t, sentinel, stdout, stderr)
-	for _, want := range []string{"~ KEY", "~ mode", "0644 -> 0600", "+ backup", "would be copied", "would save to op://", "~ restart"} {
+	wants := []string{"~ KEY", "~ mode", "+ backup", "would be copied", "would save to op://", "~ restart"}
+	if runtime.GOOS != "windows" {
+		wants = append(wants, "0644 -> 0600")
+	}
+	for _, want := range wants {
 		if !strings.Contains(stdout, want) {
 			t.Errorf("preview missing %q: %q", want, stdout)
 		}

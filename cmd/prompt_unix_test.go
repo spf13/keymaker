@@ -51,7 +51,8 @@ func TestPromptHiddenOnPty(t *testing.T) {
 	// pty.Start makes the pty the child's controlling terminal, which is
 	// what a real prompt runs on.
 	child := exec.Command(os.Args[0])
-	child.Env = append(os.Environ(),
+	child.Env = append(os.Environ(), "CI=", // GitHub Actions sets CI=true, which disables prompts
+
 		envRole+"="+roleCLI,
 		envCLIArgs+"=keys update KEY -f "+path,
 	)
@@ -128,7 +129,8 @@ func TestPromptCtrlC(t *testing.T) {
 		t.Fatal(err)
 	}
 	child := exec.Command(os.Args[0])
-	child.Env = append(os.Environ(), envRole+"="+roleCLI, envCLIArgs+"=keys update KEY -f "+path)
+	child.Env = append(os.Environ(), "CI=", // GitHub Actions sets CI=true, which disables prompts
+		envRole+"="+roleCLI, envCLIArgs+"=keys update KEY -f "+path)
 	child.Stdin, child.Stdout, child.Stderr = slave, slave, slave
 	child.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
 	if err := child.Start(); err != nil {
