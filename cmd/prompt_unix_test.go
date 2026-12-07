@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -169,6 +170,12 @@ func TestPromptCtrlC(t *testing.T) {
 		t.Errorf("file changed: %q", data)
 	}
 	after, err := term.GetState(int(slave.Fd()))
+	if err != nil && runtime.GOOS == "darwin" {
+		// darwin revokes the slave once the session leader exits, so its
+		// state cannot be read back; the Linux run carries this check.
+		t.Logf("terminal state unreadable after exit on darwin: %v", err)
+		return
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
