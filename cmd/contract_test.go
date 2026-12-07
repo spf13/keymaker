@@ -468,3 +468,53 @@ func TestSentinelNewPaths(t *testing.T) {
 	}
 	assertNoSentinelInArgv(t, h)
 }
+
+// TestUnchangedSkipsSinks: when the file already holds the value, neither
+// the clipboard nor 1Password is written, matching "nothing written".
+func TestUnchangedSkipsSinks(t *testing.T) {
+	h := newHarness(t)
+	dir := t.TempDir()
+	opFixture(t, dir)
+	clipOut := filepath.Join(dir, "clip.txt")
+	editOut := filepath.Join(dir, "op-edit.json")
+	t.Setenv(envClipOut, clipOut)
+	t.Setenv(envOpEditOut, editOut)
+	path := h.localFile(t, "app.env", "KEY=same\n", 0o600)
+	stdout, _, code := runCode(t, bytes.NewBufferString("same\n"), "keys", "update", "KEY", "-f", path,
+		"--from", "-", "--copy", "--save", "op://Personal/api/apikey", "--json")
+	if code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	var res map[string]any
+	if err := json.Unmarshal([]byte(stdout), &res); err != nil || res["action"] != "unchanged" || res["clipboard"] != false {
+		t.Errorf("json = %v (%v)", res, err)
+	}
+	for _, f := range []string{clipOut, editOut} {
+		if _, err := os.Stat(f); err == nil {
+			t.Errorf("%s written for an unchanged value", filepath.Base(f))
+		}
+	}
+}
+
+// TestTerminalRendering pins the human table of keys list and the printed
+// paths of backups list.
+func TestTerminalRendering(t *testing.T) {
+	h := newHarness(t)
+	path := h.localFile(t, "app.env", "API_KEY=x\nEMPTY=\n", 0o600)
+	var out ttyBuffer
+	if code := cmd.Run(t.Context(), []string{"keys", "list", "-f", path, "--no-color"}, bytes.NewReader(nil), &out, &bytes.Buffer{}); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	want := "KEY      LINE  VALUE\nAPI_KEY  1     ✓ set\nEMPTY    2     ✗ empty\n"
+	if out.String() != want {
+		t.Errorf("table =\n%q\nwant\n%q", out.String(), want)
+	}
+	if _, _, code := runCode(t, bytes.NewBufferString("y\n"), "keys", "update", "API_KEY", "-f", path, "--from", "-"); code != 0 {
+		t.Fatal(code)
+	}
+	backups, _ := filepath.Glob(path + ".bak-keymaker-*")
+	stdout, _, code := runCode(t, nil, "backups", "list", "-f", path)
+	if code != 0 || len(backups) != 1 || stdout != backups[0]+"\n" {
+		t.Errorf("backups list = %q (exit %d), want %v", stdout, code, backups)
+	}
+}

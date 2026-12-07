@@ -234,6 +234,11 @@ func runChange(c *cobra.Command, g *globals, file string, o *changeOpts, key str
 		if o.preview {
 			return reportChange(c, g, res, o)
 		}
+		if res.Action == keyfile.Unchanged {
+			// The file already holds this value: nothing is written,
+			// so the sinks are not written either.
+			return reportChange(c, g, res, o)
+		}
 	}
 	if o.copy {
 		progress("copying to the clipboard")
