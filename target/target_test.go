@@ -20,6 +20,7 @@ func TestParse(t *testing.T) {
 		{spec: "host.example:/etc/app.env", host: "host.example", path: "/etc/app.env"},
 		{spec: "user@host:/etc/app.env", host: "user@host", path: "/etc/app.env"},
 		{spec: "[::1]:/etc/app.env", host: "[::1]", path: "/etc/app.env"},
+		{spec: "user@[2001:db8::1]:/etc/app.env", host: "user@[2001:db8::1]", path: "/etc/app.env"},
 		{spec: "", errMsg: "empty target"},
 		{spec: "host.example:", errMsg: "needs a path"},
 		{spec: "-oProxyCommand=evil:/etc/app.env", errMsg: "bad host"},

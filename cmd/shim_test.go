@@ -114,6 +114,12 @@ func shimSSH(argv []string) int {
 	}
 	remote := argv[len(argv)-1]
 	switch {
+	case strings.HasPrefix(remote, "[ -e ") && strings.HasSuffix(remote, " ] && echo y"):
+		name := unshQuote(strings.TrimSuffix(strings.TrimPrefix(remote, "[ -e "), " ] && echo y"))
+		if _, err := os.Stat(remoteToLocal(name)); err == nil {
+			fmt.Fprintln(os.Stdout, "y")
+		}
+		return 0
 	case strings.HasPrefix(remote, "cat -- "):
 		data, err := os.ReadFile(remoteToLocal(unshQuote(strings.TrimPrefix(remote, "cat -- "))))
 		if err != nil {
@@ -139,6 +145,13 @@ func shimSSH(argv []string) int {
 			return 1
 		}
 		return exitOnErr(f.Close())
+
+	case strings.HasPrefix(remote, "cat > ") && os.Getenv("ROTKEY_TEST_ECHO_STDERR") != "":
+		// A misbehaving remote that echoes its stdin back on stderr: rotkey
+		// must scrub it before printing any error.
+		data, _ := io.ReadAll(os.Stdin)
+		_, _ = os.Stderr.Write(data)
+		return 1
 
 	case strings.HasPrefix(remote, "cat > "):
 		rest := strings.TrimPrefix(remote, "cat > ")
@@ -184,7 +197,8 @@ func shimSSH(argv []string) int {
 		return 0
 
 	case strings.HasPrefix(remote, "ls -1d -- "):
-		pattern := unshQuote(strings.TrimSuffix(strings.TrimPrefix(remote, "ls -1d -- "), "* 2>/dev/null"))
+		lsArg, _, _ := strings.Cut(strings.TrimPrefix(remote, "ls -1d -- "), " || true")
+		pattern := unshQuote(strings.TrimSuffix(lsArg, "* 2>/dev/null"))
 		entries, err := os.ReadDir(filepath.Dir(remoteToLocal(pattern)))
 		if err != nil {
 			return 1

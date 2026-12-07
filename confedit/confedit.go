@@ -128,12 +128,17 @@ func parseLine(text string) (a assign, ok bool, err error) {
 	case strings.HasPrefix(text, "Environment="):
 		rest := text[len("Environment="):]
 		if strings.HasPrefix(rest, `"`) {
-			end := strings.LastIndexByte(rest, '"')
+			// A quoted Environment= wrapper holds exactly one assignment:
+			// scan for the FIRST closing quote, honoring backslash escapes.
+			// Anything but whitespace after it means several assignments
+			// (Environment="A=1" "B=2"), which rotkey refuses rather than
+			// silently rewriting only the first one.
+			end := closingQuote(rest, '"')
 			if end <= 0 {
 				return a, false, errors.New("unterminated quoted Environment= line")
 			}
 			if strings.TrimSpace(rest[end+1:]) != "" {
-				return a, false, errors.New("unexpected text after quoted Environment= value")
+				return a, false, errors.New("quoted Environment= line with more than one assignment is not supported")
 			}
 			k, kok, kerr := splitKV(rest[1:end])
 			if kerr != nil {
@@ -150,6 +155,11 @@ func parseLine(text string) (a assign, ok bool, err error) {
 			k.quote = 0
 			k.tail = `"`
 			return k, true, nil
+		}
+		// An unquoted Environment= line splits on whitespace into several
+		// assignments; rotkey only rewrites lines with exactly one.
+		if strings.ContainsAny(rest, " \t") {
+			return a, false, errors.New("Environment= line with several assignments is not supported")
 		}
 		k, kok, kerr := splitKV(rest)
 		if kerr != nil {
@@ -186,8 +196,8 @@ func parseLine(text string) (a assign, ok bool, err error) {
 }
 
 // splitKV parses KEY=value out of s. The value may carry one pair of
-// surrounding quotes; trailing whitespace after an unquoted value is kept in
-// tail so it survives the rewrite.
+// surrounding quotes; an inline comment after the value, and trailing
+// whitespace, are kept in tail so they survive the rewrite.
 func splitKV(s string) (a assign, ok bool, err error) {
 	eq := strings.IndexByte(s, '=')
 	if eq <= 0 {
@@ -204,22 +214,58 @@ func splitKV(s string) (a assign, ok bool, err error) {
 		return a, true, nil
 	}
 	if q := rest[0]; q == '"' || q == '\'' {
-		end := strings.LastIndexByte(rest, q)
+		end := closingQuote(rest, q)
 		if end <= 0 {
 			return a, false, fmt.Errorf("cannot parse quoted value of %s", key)
 		}
-		if strings.TrimSpace(rest[end+1:]) != "" {
+		after := rest[end+1:]
+		trimmedAfter := strings.TrimLeft(after, " \t")
+		if trimmedAfter != "" && trimmedAfter[0] != '#' {
 			return a, false, fmt.Errorf("unexpected text after quoted value of %s", key)
 		}
 		a.quote = q
 		a.value = rest[1:end]
-		a.tail = rest[end+1:]
+		a.tail = after
 		return a, true, nil
 	}
-	trimmed := strings.TrimRight(rest, " \t")
+	value := rest
+	if i := commentStart(rest); i >= 0 {
+		value = rest[:i]
+	}
+	trimmed := strings.TrimRight(value, " \t")
 	a.value = trimmed
 	a.tail = rest[len(trimmed):]
 	return a, true, nil
+}
+
+// closingQuote finds the first closing quote of the style q, honoring
+// backslash escapes inside double quotes (single-quoted regions are
+// literal in dotenv and systemd).
+func closingQuote(s string, q byte) int {
+	for i := 1; i < len(s); i++ {
+		if s[i] == '\\' && q == '"' {
+			i++
+			continue
+		}
+		if s[i] == q {
+			return i
+		}
+	}
+	return -1
+}
+
+// commentStart finds a '#' that starts an inline comment: at the start of
+// the value region or preceded by whitespace.
+func commentStart(s string) int {
+	if strings.HasPrefix(s, "#") {
+		return 0
+	}
+	for i := 1; i < len(s); i++ {
+		if s[i] == '#' && (s[i-1] == ' ' || s[i-1] == '\t') {
+			return i
+		}
+	}
+	return -1
 }
 
 // Set replaces key's value. Missing keys are an error unless add is set, in
@@ -341,6 +387,11 @@ func encodeValue(v secret.Value, format Format, outer bool, origQuote byte) (str
 	s := string(v.Bytes())
 	if strings.ContainsAny(s, "\n\r") {
 		return "", errors.New("value must not contain a newline")
+	}
+	if format == Systemd {
+		// systemd expands % specifiers (%h, %n, ...) in unit file values;
+		// %% is the literal escape.
+		s = strings.ReplaceAll(s, "%", "%%")
 	}
 	if outer {
 		// Inside Environment="KEY=value" the value already sits in double

@@ -128,7 +128,8 @@ $ rotkey set .env API_KEY --generate base64:32 --clip --save-op op://Prod/api/ke
   printing, so even a misbehaving helper cannot echo it.
 - **Files**: mode 600 by default; local writes go through a temp file and
   rename so a crash never truncates the secret file; symlinks are resolved
-  before the rewrite.
+  before the rewrite, and the original owner (uid/gid) is carried onto the
+  new file so `sudo rotkey set` does not hand a service's config to root.
 
 ## Line formats
 
@@ -139,9 +140,12 @@ quoted when they contain whitespace, quotes, `$`, `#`, `=`, or a backslash:
 single quotes first (literal everywhere), double quotes with escapes when a
 single quote is present. A value containing both a single quote and a
 dollar sign cannot be encoded safely in a dotenv line and is refused rather
-than written ambiguously. Inside `Environment="KEY=v"`, the value is
-C-escaped for the double-quoted context (systemd does not expand `$`
-there).
+than written ambiguously. Inline `# comment` annotations after a value are
+preserved. Inside `Environment="KEY=v"`, the value is C-escaped for the
+double-quoted context (systemd does not expand `$` there, so it stays
+literal, while `%` is escaped as `%%` because systemd expands specifiers).
+Environment= lines that carry several assignments
+(`Environment="A=1" "B=2"`) are refused rather than partially rewritten.
 
 ## Threat model — and what this does *not* protect
 

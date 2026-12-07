@@ -284,7 +284,6 @@ func TestSentinelNeverPrinted(t *testing.T) {
 			t.Errorf("generated value = %q, want 64 hex chars", value)
 		}
 		assertClean(t, value, stdout, stderr)
-		assertClean(t, sentinel, "", "") // env plumbing sanity: sentinel not used here
 
 		clip, _ := os.ReadFile(clipOut)
 		if strings.TrimSpace(string(clip)) != value {
@@ -306,6 +305,39 @@ func TestSentinelNeverPrinted(t *testing.T) {
 			t.Errorf("1Password field = %v, want the generated value", fieldVal)
 		}
 		assertNoSentinelInArgv(t, h)
+	})
+
+	t.Run("ssh failure scrubs echoed value", func(t *testing.T) {
+		h := newHarness(t)
+		t.Setenv("ROTKEY_TEST_ECHO_STDERR", "1")
+		h.remoteFile(t, "/srv/app.env", "KEY=old\n", 0o600)
+		_, _, err := runCLI(t, bytes.NewBufferString(sentinel+"\n"), "set", "fakehost:/srv/app.env", "KEY", "--stdin")
+		if err == nil {
+			t.Fatal("set succeeded against a failing remote")
+		}
+		if strings.Contains(err.Error(), sentinel) {
+			t.Errorf("error message leaked the echoed value: %q", err)
+		}
+		if !strings.Contains(err.Error(), "[redacted]") {
+			t.Errorf("error message does not show the scrubbed value: %q", err)
+		}
+		assertNoSentinelInArgv(t, h)
+	})
+
+	t.Run("remote path with spaces and quotes", func(t *testing.T) {
+		h := newHarness(t)
+		h.remoteFile(t, "/srv/my app's.env", "KEY=old\n", 0o600)
+		stdout, stderr, err := runCLI(t, bytes.NewBufferString("v1\n"), "set", "fakehost:/srv/my app's.env", "KEY", "--stdin")
+		if err != nil {
+			t.Fatalf("set failed: %v\nstderr: %s", err, stderr)
+		}
+		data, _ := os.ReadFile(filepath.Join(h.remote, "srv", "my app's.env"))
+		if string(data) != "KEY=v1\n" {
+			t.Errorf("remote file = %q", data)
+		}
+		if !strings.Contains(stdout, "changed: true") {
+			t.Errorf("stdout = %q", stdout)
+		}
 	})
 
 	t.Run("check", func(t *testing.T) {

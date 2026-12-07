@@ -17,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/spf13/rotkey/secret"
 )
 
 // backupPrefix and backupStamp format backup names as
@@ -70,14 +72,16 @@ func (t Target) String() string {
 }
 
 func splitRemote(spec string) (host, path string, remote bool) {
-	if strings.HasPrefix(spec, "[") {
-		if i := strings.IndexByte(spec, ']'); i > 0 && i+1 < len(spec) && spec[i+1] == ':' {
-			return spec[:i+1], spec[i+2:], true
-		}
-		return "", "", false
-	}
 	i := strings.IndexByte(spec, ':')
 	if i < 0 {
+		return "", "", false
+	}
+	// A bracketed IPv6 literal (optionally user@[::1]) owns the first
+	// colon; look for it before the plain host split.
+	if j := strings.IndexByte(spec[:i], '['); j >= 0 {
+		if k := strings.IndexByte(spec, ']'); k > j && k+1 < len(spec) && spec[k+1] == ':' {
+			return spec[:k+1], spec[k+2:], true
+		}
 		return "", "", false
 	}
 	host, path = spec[:i], spec[i+1:]
@@ -91,7 +95,7 @@ func splitRemote(spec string) (host, path string, remote bool) {
 // hostRE accepts resolvable hostnames, user@host pairs and bracketed IPv6
 // literals, and rejects anything that could change how ssh itself parses its
 // command line.
-var hostRE = regexp.MustCompile(`^(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9_][A-Za-z0-9_.@-]*)$`)
+var hostRE = regexp.MustCompile(`^(?:[A-Za-z0-9_][A-Za-z0-9_.@-]*@\[[0-9A-Fa-f:.]+\]|\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9_][A-Za-z0-9_.@-]*)$`)
 
 func validHost(host string) error {
 	if !hostRE.MatchString(host) {
@@ -101,7 +105,7 @@ func validHost(host string) error {
 }
 
 // unitRE accepts systemd unit names.
-var unitRE = regexp.MustCompile(`^[A-Za-z0-9@._:\\-]+$`)
+var unitRE = regexp.MustCompile(`^[A-Za-z0-9@._:-]+$`)
 
 // File is the content and mode of a target file.
 type File struct {
@@ -228,14 +232,15 @@ func writeLocal(path string, data []byte, mode os.FileMode) error {
 	if err := os.Chmod(name, mode); err != nil {
 		return err
 	}
+	preserveOwner(name, real)
 	if err := os.Rename(name, real); err != nil {
 		return fmt.Errorf("replacing %s: %w", real, err)
 	}
 	return nil
 }
 
-// BackupName is the backup path Write would use at time now.
-func (t Target) BackupName(now time.Time) string {
+// backupName is the backup path a write at time now would use.
+func (t Target) backupName(now time.Time) string {
 	return t.path + backupPrefix + now.UTC().Format(backupStamp)
 }
 
@@ -243,25 +248,31 @@ func (t Target) BackupName(now time.Time) string {
 // It never overwrites an existing backup: a collision with an existing name
 // gets a -N suffix.
 func (t Target) Backup(ctx context.Context, data []byte) (string, error) {
-	base := t.BackupName(time.Now())
+	base := t.backupName(time.Now())
 	for i := range 100 {
 		name := base
 		if i > 0 {
 			name = fmt.Sprintf("%s-%d", base, i)
 		}
-		if !t.Remote() {
-			if err := writeFileExcl(name, data); err != nil {
-				if os.IsExist(err) {
-					continue
-				}
+		if t.Remote() {
+			// Existence is checked with a machine-readable test rather than
+			// parsed shell error text, which differs per remote shell.
+			out, err := t.ssh(ctx, "[ -e "+shQuote(name)+" ] && echo y")
+			if err != nil {
+				return "", fmt.Errorf("checking backup name %s: %w", name, err)
+			}
+			if strings.TrimSpace(string(out)) == "y" {
+				continue
+			}
+			// set -C stays as the backstop against a concurrent writer;
+			// umask 077 pins mode 600.
+			if _, err := t.sshStdin(ctx, "set -C; umask 077; cat > "+shQuote(name), data); err != nil {
 				return "", fmt.Errorf("writing backup %s: %w", name, err)
 			}
 			return name, nil
 		}
-		// set -C makes the shell refuse to clobber; umask 077 pins mode 600.
-		cmd := "set -C; umask 077; cat > " + shQuote(name)
-		if _, err := t.sshStdin(ctx, cmd, data); err != nil {
-			if strings.Contains(err.Error(), "File exists") {
+		if err := writeFileExcl(name, data); err != nil {
+			if os.IsExist(err) {
 				continue
 			}
 			return "", fmt.Errorf("writing backup %s: %w", name, err)
@@ -289,7 +300,10 @@ func (t Target) Backups(ctx context.Context) ([]string, error) {
 	if !t.Remote() {
 		return filepath.Glob(pattern + "*")
 	}
-	out, _ := t.ssh(ctx, "ls -1d -- "+shQuote(pattern)+"* 2>/dev/null")
+	out, err := t.ssh(ctx, "ls -1d -- "+shQuote(pattern)+"* 2>/dev/null || true")
+	if err != nil {
+		return nil, err
+	}
 	var names []string
 	for _, name := range strings.Split(string(out), "\n") {
 		if name = strings.TrimSpace(name); strings.HasPrefix(name, pattern) && len(name) > len(pattern) {
@@ -338,9 +352,16 @@ func (t Target) sshStdin(ctx context.Context, remote string, data []byte) ([]byt
 		cmd.Stdin = bytes.NewReader(data)
 	}
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("ssh %s: %w: %s", t.host, err, strings.TrimSpace(stderr.String()))
+		return nil, fmt.Errorf("ssh %s: %w: %s", t.host, err, scrubRemoteDiag(stderr.Bytes(), data))
 	}
 	return stdout.Bytes(), nil
+}
+
+// scrubRemoteDiag strips the piped file content from ssh diagnostics before
+// they reach an error message: a chatty remote must not be able to echo the
+// secret back through rotkey's own output.
+func scrubRemoteDiag(stderr, data []byte) string {
+	return strings.TrimSpace(secret.Scrub(stderr, secret.New(string(data))))
 }
 
 // shQuote single-quotes s for a POSIX shell.

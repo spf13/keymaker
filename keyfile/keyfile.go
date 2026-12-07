@@ -8,7 +8,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"time"
 
 	"github.com/spf13/rotkey/confedit"
 	"github.com/spf13/rotkey/secret"
@@ -69,7 +68,8 @@ func Set(ctx context.Context, req Request) (Result, error) {
 	}
 	if req.Preview {
 		res.Preview = true
-		res.Backup = req.Target.BackupName(time.Now())
+		// No backup path is reported: none is written, and a hypothetical
+		// name would not match the one a later real run uses.
 		return res, nil
 	}
 	bak, err := req.Target.Backup(ctx, cur.Data)

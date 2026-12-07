@@ -120,11 +120,14 @@ func TestSetPreview(t *testing.T) {
 	if !res.Preview || !res.Changed {
 		t.Fatalf("Result = %+v", res)
 	}
+	if res.Backup != "" {
+		t.Errorf("preview reported a backup path %q; nothing is written", res.Backup)
+	}
 	if got := readFile(t, path); got != "KEY=old\n" {
 		t.Errorf("preview wrote the file: %q", got)
 	}
-	if _, err := os.Stat(res.Backup); !os.IsNotExist(err) {
-		t.Errorf("preview wrote a backup at %s", res.Backup)
+	if matches, _ := filepath.Glob(path + ".bak-rotkey-*"); len(matches) != 0 {
+		t.Errorf("preview wrote backups: %v", matches)
 	}
 }
 
