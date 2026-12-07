@@ -1,6 +1,7 @@
 BIN      ?= keymaker
 VERSION  ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 GOFLAGS  ?=
+GOLANGCI_LINT ?= golangci-lint
 
 .PHONY: build test race vet fmt lint cross clean
 
@@ -19,10 +20,11 @@ vet:
 fmt:
 	gofmt -l .
 
-# LINT may point at a golangci-lint outside PATH. The timeout stops a hung
-# lint: golangci-lint v2 has no default timeout and serializes machine-wide.
+# GOLANGCI_LINT may point at a binary outside PATH. --timeout stops a hung
+# lint (v2 has no default) without GNU timeout, which stock macOS lacks;
+# golangci-lint serializes machine-wide, hence --allow-parallel-runners.
 lint:
-	timeout 900 $(if $(LINT),$(LINT),golangci-lint) run --allow-parallel-runners ./...
+	$(GOLANGCI_LINT) run --allow-parallel-runners --timeout 15m ./...
 
 cross:
 	@for goos in linux darwin windows; do \

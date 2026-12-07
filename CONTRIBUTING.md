@@ -12,8 +12,8 @@ handling get extra scrutiny.
 ## Development
 
 Requires Go 1.26 or newer and `make`. On Linux and macOS, `golangci-lint`
-v2 is used by the lint target; if it is not on `PATH`, set `LINT` to its
-path.
+v2 is used by the lint target; if it is not on `PATH`, set
+`GOLANGCI_LINT=/path/to/golangci-lint`.
 
 ```
 make test    # unit + contract + pty tests with fake ssh/op/clipboard shims
