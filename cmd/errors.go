@@ -1,0 +1,230 @@
+package cmd
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"slices"
+	"strings"
+
+	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
+
+	"github.com/spf13/keymaker/confedit"
+	"github.com/spf13/keymaker/secret"
+	"github.com/spf13/keymaker/target"
+)
+
+// Exit codes. They are part of keymaker's API: scripts and agents branch on
+// them, so they never change meaning within a major version.
+const (
+	ExitOK         = 0   // success, preview, unchanged, empty list
+	ExitFailure    = 1   // runtime or upstream failure
+	ExitUsage      = 2   // bad flags or arguments, or missing input without a terminal
+	ExitAuth       = 3   // authentication or permission failure
+	ExitNotFound   = 4   // file, key, or 1Password item not found
+	ExitConflict   = 5   // conflict or failed precondition
+	ExitInterrupt  = 130 // SIGINT
+	ExitTerminated = 143 // SIGTERM
+)
+
+// Error is a failure the CLI reports: what failed (Message), the exact next
+// step (Run), and whether retrying can help. Under --json it is rendered as
+// {"error":{...}} on stderr.
+type Error struct {
+	Code      string `json:"code"`
+	ExitCode  int    `json:"exit_code"`
+	Message   string `json:"message"`
+	Run       string `json:"run,omitempty"`
+	Retryable bool   `json:"retryable"`
+	err       error
+}
+
+func (e *Error) Error() string { return e.Message }
+func (e *Error) Unwrap() error { return e.err }
+
+func usageError(c *cobra.Command, err error) *Error {
+	return &Error{
+		Code:     "USAGE",
+		ExitCode: ExitUsage,
+		Message:  err.Error(),
+		Run:      c.CommandPath() + " --help",
+		err:      err,
+	}
+}
+
+// classify turns any error into an *Error. c is the command that ran; it
+// supplies the command path and the --file value for next-step hints.
+func classify(c *cobra.Command, err error) *Error {
+	if e, ok := errors.AsType[*Error](err); ok {
+		return e
+	}
+	msg := err.Error()
+	e := &Error{Code: "FAILED", ExitCode: ExitFailure, Message: msg, err: err}
+	key, file := hintArgs(c)
+
+	if se, ok := errors.AsType[SignalError](err); ok {
+		e.Code, e.ExitCode, e.Retryable = "INTERRUPTED", se.ExitCode(), true
+		e.Message = "interrupted; nothing further was written"
+		return e
+	}
+
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		e.Code, e.Retryable = "TIMEOUT", true
+		e.Run = "rerun with a longer --timeout, e.g. --timeout 5m"
+
+	// Usage: the invocation itself is wrong.
+	case errors.Is(err, secret.ErrNoTerminal):
+		e.Code, e.ExitCode = "INPUT_REQUIRED", ExitUsage
+		e.Message = "no value given and no terminal to prompt on"
+		e.Run = fmt.Sprintf("pipe it in: printf '%%s' \"$VALUE\" | %s %s -f %s --from -   (or --from op://vault/item/field, or --from random)", c.CommandPath(), key, file)
+	case errors.Is(err, secret.ErrEmpty):
+		e.Code, e.ExitCode = "EMPTY_VALUE", ExitUsage
+		e.Run = "supply a non-empty value; keymaker never blanks a key"
+	case errors.Is(err, secret.ErrBadSpec), errors.Is(err, target.ErrBadTarget),
+		errors.Is(err, target.ErrBadUnit), errors.Is(err, confedit.ErrInvalidKey):
+		e.Code, e.ExitCode = "USAGE", ExitUsage
+		e.Run = c.CommandPath() + " --help"
+
+	// Auth and permission.
+	case errors.Is(err, target.ErrAuth):
+		e.Code, e.ExitCode = "SSH_AUTH", ExitAuth
+		e.Run = fmt.Sprintf("check key-based ssh access: ssh -o BatchMode=yes %s true", hostOf(file))
+	case errors.Is(err, secret.ErrOpAuth):
+		e.Code, e.ExitCode = "OP_AUTH", ExitAuth
+		e.Run = "sign in to 1Password: eval \"$(op signin)\""
+	case errors.Is(err, fs.ErrPermission):
+		e.Code, e.ExitCode = "PERMISSION_DENIED", ExitAuth
+		e.Run = fmt.Sprintf("rerun as a user who can read and write %s (for example with sudo)", file)
+
+	// Not found.
+	case errors.Is(err, confedit.ErrMissingKey):
+		e.Code, e.ExitCode = "KEY_NOT_FOUND", ExitNotFound
+		e.Run = fmt.Sprintf("keymaker keys list -f %s   (or add it: keymaker keys create %s -f %s)", file, key, file)
+	case errors.Is(err, secret.ErrOpNotFound):
+		e.Code, e.ExitCode = "OP_NOT_FOUND", ExitNotFound
+		e.Run = "check the reference with: op item get ITEM --vault VAULT; create the field first if it is missing"
+	case errors.Is(err, fs.ErrNotExist):
+		e.Code, e.ExitCode = "FILE_NOT_FOUND", ExitNotFound
+		e.Run = fmt.Sprintf("check the path; keymaker edits existing files only (create one with: touch %s)", file)
+
+	// Conflict or precondition.
+	case errors.Is(err, confedit.ErrKeyExists):
+		e.Code, e.ExitCode = "KEY_EXISTS", ExitConflict
+		e.Run = fmt.Sprintf("keymaker keys update %s -f %s", key, file)
+	case errors.Is(err, confedit.ErrDuplicateKey):
+		e.Code, e.ExitCode = "DUPLICATE_KEY", ExitConflict
+		e.Run = "remove the extra lines so the key appears once, then rerun"
+	case errors.Is(err, confedit.ErrUnparsable):
+		e.Code, e.ExitCode = "UNSUPPORTED_LINE", ExitConflict
+		e.Run = "rewrite that line as KEY=value (one assignment per line), then rerun"
+	case errors.Is(err, confedit.ErrUnencodable):
+		e.Code, e.ExitCode = "VALUE_UNENCODABLE", ExitConflict
+		e.Run = "choose a value without a newline, or without both ' and $"
+	case errors.Is(err, secret.ErrNoClipboard):
+		e.Code, e.ExitCode = "NO_CLIPBOARD", ExitConflict
+		e.Run = "install wl-clipboard (Wayland) or xclip (X11), or drop --copy"
+
+	// Transient.
+	case errors.Is(err, target.ErrUnreachable):
+		e.Code, e.Retryable = "HOST_UNREACHABLE", true
+		e.Run = fmt.Sprintf("check the host is up and reachable: ssh %s true", hostOf(file))
+	}
+	return e
+}
+
+// hintArgs returns the KEY argument and --file value to quote in hints.
+func hintArgs(c *cobra.Command) (key, file string) {
+	key, file = "KEY", "FILE"
+	if c == nil {
+		return key, file
+	}
+	if f := c.Flags().Lookup("file"); f != nil && f.Value.String() != "" {
+		file = shellWord(f.Value.String())
+	}
+	if args := c.Flags().Args(); len(args) > 0 && confedit.ValidateKey(args[0]) == nil {
+		key = args[0]
+	}
+	return key, file
+}
+
+func hostOf(file string) string {
+	if t, err := target.Parse(file); err == nil && t.Remote() {
+		return t.Host()
+	}
+	return "HOST"
+}
+
+// shellWord quotes s for a POSIX shell when it needs it, so a Run hint is
+// copy-pasteable.
+func shellWord(s string) string {
+	if s != "" && !strings.ContainsAny(s, " \t'\"$`\\|&;<>()*?[]#~!{}") {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// renamedFlags maps flags from rotkey v0.1 and common habits to their
+// keymaker spelling, so a reflexive --dry-run gets a pointer, not a shrug.
+var renamedFlags = map[string]string{
+	"dry-run":   "--preview",
+	"dryrun":    "--preview",
+	"stdin":     "--from -",
+	"generate":  "--from random[:hex|base64[:BYTES]]",
+	"from-op":   "--from op://vault/item/field",
+	"clip":      "--copy",
+	"save-op":   "--save op://vault/item/field",
+	"add":       "the create verb: keymaker keys create KEY",
+	"force":     "nothing: keymaker never needs force; see --preview",
+	"overwrite": "the update verb: keymaker keys update KEY",
+}
+
+// flagError rewrites pflag's parse errors as usage errors with a suggestion.
+func flagError(c *cobra.Command, err error) error {
+	msg := err.Error()
+	if name, ok := strings.CutPrefix(msg, "unknown flag: --"); ok {
+		if hint, ok := renamedFlags[name]; ok {
+			msg += "; use " + hint
+		} else if s := closestFlag(c, name); s != "" {
+			msg += fmt.Sprintf("; did you mean --%s?", s)
+		}
+	}
+	return usageError(c, errors.New(msg))
+}
+
+func closestFlag(c *cobra.Command, name string) string {
+	best, bestD := "", 3
+	visit := func(f *pflag.Flag) {
+		if f.Hidden {
+			return
+		}
+		if d := levenshtein(name, f.Name); d < bestD {
+			best, bestD = f.Name, d
+		}
+	}
+	c.Flags().VisitAll(visit)
+	c.InheritedFlags().VisitAll(visit)
+	return best
+}
+
+func levenshtein(a, b string) int {
+	prev := make([]int, len(b)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(a); i++ {
+		cur := make([]int, len(b)+1)
+		cur[0] = i
+		for j := 1; j <= len(b); j++ {
+			cost := 1
+			if a[i-1] == b[j-1] {
+				cost = 0
+			}
+			cur[j] = slices.Min([]int{prev[j] + 1, cur[j-1] + 1, prev[j-1] + cost})
+		}
+		prev = cur
+	}
+	return prev[len(b)]
+}

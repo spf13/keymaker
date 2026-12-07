@@ -1,51 +1,233 @@
-// Package cmd is rotkey's CLI surface.
+// Package cmd is keymaker's CLI surface: the Cobra command tree, flags,
+// output streams and exit codes. The work itself lives in keyfile, confedit,
+// secret and target, none of which import Cobra.
 package cmd
 
 import (
+	"context"
+	"errors"
 	"fmt"
-	"os"
+	"io"
+	"runtime"
 	"runtime/debug"
+	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
-
-	"github.com/spf13/rotkey/keyfile"
-	"github.com/spf13/rotkey/secret"
-	"github.com/spf13/rotkey/target"
 )
 
 // version is stamped at release time with -ldflags.
 var version = "dev"
 
-// NewRootCmd builds the rotkey command tree.
+// docsBase is the root of the versioned web docs printed under every help.
+const docsBase = "https://github.com/spf13/keymaker/blob/"
+
+// globals holds the persistent flags every command shares.
+type globals struct {
+	json    bool
+	noColor bool
+	noInput bool
+	quiet   bool
+	verbose bool
+	debug   bool
+	timeout time.Duration
+	// cancel releases the --timeout timer once the command returns.
+	cancel context.CancelFunc
+	// terseHelp is set when help was asked for with -h rather than --help.
+	terseHelp bool
+}
+
+// NewRootCmd builds the keymaker command tree. Callers drive it with
+// SetArgs/SetIn/SetOut/SetErr; Run adds exit codes and error rendering.
 func NewRootCmd() *cobra.Command {
+	_, root := newRoot()
+	return root
+}
+
+func newRoot() (*globals, *cobra.Command) {
+	g := &globals{}
 	root := &cobra.Command{
-		Use:   "rotkey",
-		Short: "Set a secret in a config file without it ever showing on screen",
-		Long: `rotkey replaces KEY=value in a secret config file, locally or on a
-POSIX host over ssh. The value never appears on screen, in process
-arguments, in logs, or in output: it travels from its source to the
-file over pipes only.
-
-Value sources, exactly one:
-  (default)   hidden prompt; requires a terminal
-  --stdin     read the value from stdin
-  --generate  hex:32|base64:32 cryptographic random
-  --from-op   op://vault/item/field via the 1Password CLI
-
-Targets:
-  /path/to/file        local file
-  host:/path/to/file   file on a POSIX host, via the system ssh
-
-Run "rotkey set --help" and "rotkey check --help" for details.`,
+		Use:   "keymaker",
+		Short: "Set secrets in config files without ever showing them",
+		Long: `keymaker sets KEY=value in a dotenv, export, or systemd Environment= file,
+locally or on a POSIX host over ssh. The value never appears on screen, in
+process arguments, in logs, or in output: it travels from its source to the
+file over pipes only. Every change backs the file up first.`,
+		Example: examples(
+			"Replace a key's value, typing it at a hidden prompt",
+			"keymaker keys update API_KEY -f .env",
+			"Agent: rotate a key on a remote host to a new random value, JSON result",
+			"keymaker keys update SESSION_SECRET -f web01:/etc/app.env --from random --json",
+			"See what a change would do, without writing anything",
+			"keymaker keys update API_KEY -f .env --from - --preview < new-key.txt",
+		),
 		Version:       versionString(),
 		SilenceUsage:  true,
 		SilenceErrors: true,
-		Args:          cobra.NoArgs,
-		RunE:          func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
+		RunE:          func(c *cobra.Command, _ []string) error { return c.Help() },
+		PersistentPreRunE: func(c *cobra.Command, _ []string) error {
+			if g.verbose {
+				g.quiet = false // -v wins over -q
+			}
+			if g.timeout > 0 {
+				ctx, cancel := context.WithTimeoutCause(c.Context(), g.timeout, context.DeadlineExceeded)
+				c.SetContext(ctx)
+				g.cancel = cancel
+			}
+			return nil
+		},
 	}
-	root.SetVersionTemplate("rotkey {{.Version}}\n")
-	root.AddCommand(newSetCmd(), newCheckCmd())
-	return root
+	root.SetVersionTemplate("keymaker {{.Version}}\n")
+	root.SetFlagErrorFunc(flagError)
+
+	pf := root.PersistentFlags()
+	pf.BoolVar(&g.json, "json", false, "print JSON on stdout (errors as JSON on stderr)")
+	pf.BoolVar(&g.noColor, "no-color", false, "disable color (also NO_COLOR=1 or TERM=dumb)")
+	pf.BoolVar(&g.noInput, "no-input", false, "never prompt; fail with exit 2 instead (also CI=true)")
+	pf.BoolVarP(&g.quiet, "quiet", "q", false, "print nothing on success except --json output")
+	pf.BoolVarP(&g.verbose, "verbose", "v", false, "print each step on stderr (wins over --quiet)")
+	pf.BoolVar(&g.debug, "debug", false, "print stack traces for internal errors")
+	pf.DurationVar(&g.timeout, "timeout", 0, "give up after this long, e.g. 30s or 5m (0 = no limit; includes prompt time)")
+
+	root.AddGroup(
+		&cobra.Group{ID: "resources", Title: "Resources:"},
+		&cobra.Group{ID: "other", Title: "Other:"},
+	)
+	keys := newKeysCmd(g)
+	keys.GroupID = "resources"
+	backups := newBackupsCmd(g)
+	backups.GroupID = "resources"
+	ver := newVersionCmd(g)
+	ver.GroupID = "other"
+	root.AddCommand(keys, backups, ver)
+	root.SetHelpCommandGroupID("other")
+	root.SetCompletionCommandGroupID("other")
+	root.SetHelpCommand(newHelpCmd(g))
+
+	defaultHelp := root.HelpFunc()
+	root.SetHelpFunc(func(c *cobra.Command, args []string) {
+		out := c.OutOrStdout()
+		if g.json {
+			_ = writeJSON(out, schemaOf(c))
+			return
+		}
+		if g.terseHelp {
+			fmt.Fprint(out, c.UsageString())
+			fmt.Fprintf(out, "\nRun '%s --help' for examples and details.\n", c.CommandPath())
+			return
+		}
+		defaultHelp(c, args)
+		fmt.Fprintf(out, "\nDocs: %s\n", docsURL(c))
+	})
+	return g, root
+}
+
+// Run executes keymaker with args and returns the process exit code. It is
+// the only entry point: main and the tests both go through it, so exit codes
+// and error rendering are tested exactly as shipped.
+func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) (code int) {
+	g, root := newRoot()
+	root.SetArgs(args)
+	root.SetIn(stdin)
+	root.SetOut(stdout)
+	root.SetErr(stderr)
+	g.terseHelp = wantsTerseHelp(args)
+
+	ran := root
+	defer func() {
+		if r := recover(); r != nil {
+			e := &Error{
+				Code:     "INTERNAL",
+				ExitCode: ExitFailure,
+				Message:  fmt.Sprintf("internal error: %v", r),
+				Run:      "rerun with --debug and report the output at https://github.com/spf13/keymaker/issues",
+			}
+			writeError(stderr, e, g.json || hasFlag(args, "--json"), newPalette(stderr, g.noColor))
+			if g.debug {
+				fmt.Fprintf(stderr, "%s\n", debug.Stack())
+			}
+			code = e.ExitCode
+		}
+	}()
+
+	c, err := root.ExecuteContextC(ctx)
+	if g.cancel != nil {
+		g.cancel()
+	}
+	if c != nil {
+		ran = c
+	}
+	if err == nil {
+		return ExitOK
+	}
+	// Errors that never reached a RunE (unknown commands, bad arguments,
+	// flag-group violations) are Cobra's usage errors.
+	e, ok := errors.AsType[*Error](err)
+	if !ok {
+		if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
+			e = classify(ran, causeOf(ctx, err))
+		} else if ranCommand(ran) {
+			e = classify(ran, err)
+		} else {
+			e = usageError(ran, err)
+		}
+	}
+	writeError(stderr, e, g.json || hasFlag(args, "--json"), newPalette(stderr, g.noColor || hasFlag(args, "--no-color")))
+	return e.ExitCode
+}
+
+// ranCommand reports whether c's RunE started; errors from before that point
+// are usage errors.
+func ranCommand(c *cobra.Command) bool {
+	return c.Annotations != nil && c.Annotations[annRan] == "true"
+}
+
+const annRan = "keymaker/ran"
+
+// markRan wraps a RunE so Run can tell runtime failures from usage errors.
+func markRan(run func(*cobra.Command, []string) error) func(*cobra.Command, []string) error {
+	return func(c *cobra.Command, args []string) error {
+		if c.Annotations == nil {
+			c.Annotations = map[string]string{}
+		}
+		c.Annotations[annRan] = "true"
+		return run(c, args)
+	}
+}
+
+func causeOf(ctx context.Context, err error) error {
+	if cause := context.Cause(ctx); cause != nil {
+		if _, ok := errors.AsType[SignalError](cause); ok {
+			return cause
+		}
+	}
+	return err
+}
+
+// hasFlag spots a boolean flag before Cobra has parsed anything, so even a
+// flag parse error honors --json and --no-color.
+func hasFlag(args []string, name string) bool {
+	for _, a := range args {
+		if a == "--" {
+			return false
+		}
+		if a == name || a == name+"=true" {
+			return true
+		}
+	}
+	return false
+}
+
+func wantsTerseHelp(args []string) bool {
+	for _, a := range args {
+		if a == "--" || a == "--help" {
+			return false
+		}
+		if a == "-h" {
+			return true
+		}
+	}
+	return false
 }
 
 // versionString prefers the release stamp and falls back to the module
@@ -60,153 +242,105 @@ func versionString() string {
 	return version
 }
 
-func newSetCmd() *cobra.Command {
-	var (
-		stdinFlag bool
-		generate  string
-		fromOp    string
-		clip      bool
-		saveOp    string
-		add       bool
-		keepMode  bool
-		preview   bool
-		jsonOut   bool
-		restart   string
-	)
-	cmd := &cobra.Command{
-		Use:   "set TARGET KEY",
-		Short: "Set a secret in a config file",
-		Long: `Set replaces KEY's value in TARGET, backing the file up first.
-
-TARGET is a local path, or host:/path/to/file for a POSIX host over ssh.
-
-The value comes from exactly one source: a hidden prompt (the default,
-needs a terminal), --stdin, --generate, or --from-op. With --generate the
-value can also be copied to the clipboard (--clip) and saved to 1Password
-(--save-op).
-
-The file is set to mode 600 unless --keep-mode is given. A preview
-(--dry-run) reports the change without writing the file or a backup.
-
-Output reports the key, the file, whether the value changed, and the
-backup path. It never prints the value.`,
-		Args: cobra.ExactArgs(2),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if (clip || saveOp != "") && generate == "" {
-				return fmt.Errorf("--clip and --save-op store a generated value; pass --generate")
-			}
-			tgt, err := target.Parse(args[0])
-			if err != nil {
-				return err
-			}
-			key := args[1]
-
-			var val secret.Value
-			switch {
-			case generate != "":
-				val, err = secret.Generate(generate)
-			case fromOp != "":
-				val, err = secret.FromOp(cmd.Context(), fromOp)
-			case stdinFlag:
-				val, err = secret.FromStdin(cmd.InOrStdin())
-			default:
-				in, _ := cmd.InOrStdin().(*os.File)
-				val, err = secret.Prompt(key, in, cmd.ErrOrStderr())
-			}
-			if err != nil {
-				return err
-			}
-			defer val.Zero()
-
-			if clip {
-				if err := secret.Clip(cmd.Context(), val); err != nil {
-					return fmt.Errorf("copying to clipboard: %w", err)
-				}
-			}
-			if saveOp != "" {
-				if err := secret.SaveOp(cmd.Context(), saveOp, val); err != nil {
-					return fmt.Errorf("saving to 1Password: %w", err)
-				}
-			}
-
-			res, err := keyfile.Set(cmd.Context(), keyfile.Request{
-				Target:   tgt,
-				Key:      key,
-				Value:    val,
-				Add:      add,
-				KeepMode: keepMode,
-				Preview:  preview,
-				Restart:  restart,
-			})
-			if err != nil {
-				if res.Backup != "" {
-					fmt.Fprintf(cmd.ErrOrStderr(), "backup kept at %s\n", res.Backup)
-				}
-				return err
-			}
-			return reportSet(cmd, res, jsonOut)
-		},
+// docsURL is the versioned README section for c.
+func docsURL(c *cobra.Command) string {
+	ref := versionString()
+	if ref == "dev" || strings.ContainsAny(ref, "-+") {
+		ref = "main"
 	}
-	cmd.Flags().BoolVar(&stdinFlag, "stdin", false, "read the value from stdin (one line, trailing newline stripped)")
-	cmd.Flags().StringVar(&generate, "generate", "", "generate the value: hex:32 or base64:32 (N random bytes; bare hex/base64 means 32)")
-	cmd.Flags().StringVar(&fromOp, "from-op", "", "read the value from 1Password: op://vault/item/field")
-	cmd.Flags().BoolVar(&clip, "clip", false, "copy a --generate value to the clipboard")
-	cmd.Flags().StringVar(&saveOp, "save-op", "", "save a --generate value to 1Password (op://vault/item[/section]/field), via JSON on stdin")
-	cmd.Flags().BoolVar(&add, "add", false, "append the key when it is missing instead of erroring")
-	cmd.Flags().BoolVar(&keepMode, "keep-mode", false, "keep the file's current mode instead of setting 0600")
-	cmd.Flags().BoolVar(&preview, "dry-run", false, "preview: report the change without writing the file or a backup")
-	cmd.Flags().BoolVar(&jsonOut, "json", false, "agent-readable JSON output")
-	cmd.Flags().StringVar(&restart, "restart", "", "restart this systemd unit on the target host after a successful write")
-	cmd.MarkFlagsMutuallyExclusive("stdin", "generate", "from-op")
-	return cmd
+	anchor := strings.ReplaceAll(strings.TrimPrefix(c.CommandPath(), "keymaker"), " ", "-")
+	anchor = strings.TrimPrefix(anchor, "-")
+	if anchor == "" {
+		return docsBase + ref + "/README.md"
+	}
+	return docsBase + ref + "/README.md#keymaker-" + anchor
 }
 
-func newCheckCmd() *cobra.Command {
-	var jsonOut bool
-	cmd := &cobra.Command{
-		Use:   "check TARGET KEY",
-		Short: "Report whether a key is set in a config file",
-		Long: `Check reports whether KEY is present and non-empty in TARGET, the
-file's mode, and whether the file differs from its newest backup. It
-never prints the value. It exits non-zero when the key is missing or
-empty.`,
-		Args: cobra.ExactArgs(2),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			tgt, err := target.Parse(args[0])
-			if err != nil {
-				return err
-			}
-			res, err := keyfile.Check(cmd.Context(), tgt, args[1])
-			if err != nil {
-				return err
-			}
-			if jsonOut {
-				return writeJSON(cmd, checkJSON{
-					Key:               res.Key,
-					File:              res.File,
-					Present:           res.Present,
-					NonEmpty:          res.NonEmpty,
-					Mode:              fmt.Sprintf("%04o", res.Mode.Perm()),
-					DiffersFromBackup: res.DiffersFromBackup,
-					Backup:            res.Backup,
-				})
-			}
-			out := cmd.OutOrStdout()
-			fmt.Fprintf(out, "key: %s\n", res.Key)
-			fmt.Fprintf(out, "file: %s\n", res.File)
-			fmt.Fprintf(out, "present: %t\n", res.Present)
-			fmt.Fprintf(out, "non-empty: %t\n", res.NonEmpty)
-			fmt.Fprintf(out, "mode: %04o\n", res.Mode.Perm())
-			if res.Backup != "" {
-				fmt.Fprintf(out, "differs from newest backup: %t\n", res.DiffersFromBackup)
-				fmt.Fprintf(out, "newest backup: %s\n", res.Backup)
-			}
-			if !res.Present || !res.NonEmpty {
-				return fmt.Errorf("key %s is missing or empty in %s", res.Key, res.File)
-			}
-			return nil
-		},
+// examples renders description/command pairs as a Cobra Example block. The
+// "# description" line above each command is also what help --json returns.
+func examples(pairs ...string) string {
+	var b strings.Builder
+	for i := 0; i+1 < len(pairs); i += 2 {
+		if i > 0 {
+			b.WriteString("\n\n")
+		}
+		fmt.Fprintf(&b, "  # %s\n  %s", pairs[i], pairs[i+1])
 	}
-	cmd.Flags().BoolVar(&jsonOut, "json", false, "agent-readable JSON output")
-	return cmd
+	return b.String()
+}
+
+type versionInfo struct {
+	Version string `json:"version"`
+	Commit  string `json:"commit"`
+	Go      string `json:"go"`
+	OS      string `json:"os"`
+	Arch    string `json:"arch"`
+}
+
+func newVersionCmd(g *globals) *cobra.Command {
+	return &cobra.Command{
+		Use:   "version",
+		Short: "Print the keymaker version",
+		Example: examples(
+			"Human",
+			"keymaker version",
+			"Agent: version, commit and platform as JSON",
+			"keymaker version --json | jq -r .version",
+		),
+		Args: cobra.NoArgs,
+		RunE: markRan(func(c *cobra.Command, _ []string) error {
+			info := versionInfo{Version: versionString(), Go: runtime.Version(), OS: runtime.GOOS, Arch: runtime.GOARCH}
+			if bi, ok := debug.ReadBuildInfo(); ok {
+				for _, s := range bi.Settings {
+					if s.Key == "vcs.revision" {
+						info.Commit = s.Value
+					}
+				}
+			}
+			if g.json {
+				return writeJSON(c.OutOrStdout(), info)
+			}
+			fmt.Fprintf(c.OutOrStdout(), "keymaker %s\n", info.Version)
+			return nil
+		}),
+	}
+}
+
+func newHelpCmd(g *globals) *cobra.Command {
+	return &cobra.Command{
+		Use:   "help [command]",
+		Short: "Help about any command",
+		Long:  "Help prints the help for any command. With --json it prints the command's\nflags, examples and subcommands as JSON, for agents.",
+		Example: examples(
+			"Human",
+			"keymaker help keys update",
+			"Agent: the whole command tree as JSON",
+			"keymaker help --json",
+		),
+		ValidArgsFunction: func(c *cobra.Command, args []string, _ string) ([]cobra.Completion, cobra.ShellCompDirective) {
+			parent, _, err := c.Root().Find(args)
+			if err != nil {
+				return nil, cobra.ShellCompDirectiveNoFileComp
+			}
+			var names []cobra.Completion
+			for _, sub := range parent.Commands() {
+				if sub.IsAvailableCommand() {
+					names = append(names, cobra.CompletionWithDesc(sub.Name(), sub.Short))
+				}
+			}
+			return names, cobra.ShellCompDirectiveNoFileComp
+		},
+		RunE: markRan(func(c *cobra.Command, args []string) error {
+			target, rest, err := c.Root().Find(args)
+			if err != nil || target == nil || len(rest) > 0 {
+				return usageError(c, fmt.Errorf("unknown help topic %q", strings.Join(args, " ")))
+			}
+			if g.json {
+				return writeJSON(c.OutOrStdout(), schemaOf(target))
+			}
+			target.InitDefaultHelpFlag()
+			target.InitDefaultVersionFlag()
+			return target.Help()
+		}),
+	}
 }

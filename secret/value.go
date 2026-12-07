@@ -52,7 +52,7 @@ func (v Value) WriteTo(w io.Writer) (int64, error) { n, err := w.Write(v.b); ret
 
 // Scrub replaces every occurrence of v in text with [redacted]. Use it on
 // subprocess diagnostics before printing them: a tool that echoes its input
-// must not leak it into rotkey's output.
+// must not leak it into keymaker's output.
 func Scrub(text []byte, v Value) string {
 	s := string(text)
 	if len(v.b) == 0 {

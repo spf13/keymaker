@@ -1,6 +1,7 @@
 package target
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
@@ -14,18 +15,18 @@ func TestParse(t *testing.T) {
 	}{
 		{spec: "/etc/app.env", path: "/etc/app.env"},
 		{spec: "app.env", path: "app.env"},
-		{spec: "relative/dir:odd", errMsg: "bad host"},
+		{spec: "relative/dir:odd", errMsg: "bad target: host"},
 		{spec: `C:\secrets\app.env`, path: `C:\secrets\app.env`},
 		{spec: "C:/secrets/app.env", path: "C:/secrets/app.env"},
 		{spec: "host.example:/etc/app.env", host: "host.example", path: "/etc/app.env"},
 		{spec: "user@host:/etc/app.env", host: "user@host", path: "/etc/app.env"},
 		{spec: "[::1]:/etc/app.env", host: "[::1]", path: "/etc/app.env"},
 		{spec: "user@[2001:db8::1]:/etc/app.env", host: "user@[2001:db8::1]", path: "/etc/app.env"},
-		{spec: "", errMsg: "empty target"},
+		{spec: "", errMsg: "bad target: empty"},
 		{spec: "host.example:", errMsg: "needs a path"},
-		{spec: "-oProxyCommand=evil:/etc/app.env", errMsg: "bad host"},
-		{spec: "bad host:/etc/app.env", errMsg: "bad host"},
-		{spec: "host$/etc:x", errMsg: "bad host"},
+		{spec: "-oProxyCommand=evil:/etc/app.env", errMsg: "bad target: host"},
+		{spec: "bad host:/etc/app.env", errMsg: "bad target: host"},
+		{spec: "host$/etc:x", errMsg: "bad target: host"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.spec, func(t *testing.T) {
@@ -52,5 +53,30 @@ func TestParse(t *testing.T) {
 				t.Errorf("Remote() = %t for host %q", tgt.Remote(), tt.host)
 			}
 		})
+	}
+}
+
+func TestRemoteWriteCmdStagesAndChecksSize(t *testing.T) {
+	got := remoteWriteCmd("/srv/it's.env", 42, 0o600)
+	for _, want := range []string{
+		`f='/srv/it'\''s.env'`,
+		"umask 077",
+		`mktemp "$(dirname -- "$f")/.keymaker.XXXXXX"`,
+		`trap 'rm -f -- "$t"' EXIT`,
+		`= 42 ] && cat -- "$t" > "$f"`,
+		`&& chmod 600 -- "$f"`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("remoteWriteCmd missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(remoteWriteCmd("/a", 1, 0), "chmod") {
+		t.Error("mode 0 must not chmod")
+	}
+}
+
+func TestClassifySSH(t *testing.T) {
+	if err := classifySSH(errors.New("exec: not found"), ""); err.Error() != "exec: not found" {
+		t.Errorf("non-exit error = %v", err)
 	}
 }

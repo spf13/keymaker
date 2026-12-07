@@ -1,29 +1,21 @@
-// Command rotkey sets a secret in a config file without ever showing it.
+// Command keymaker sets a secret in a config file without ever showing it.
 package main
 
 import (
 	"context"
-	"fmt"
 	"os"
-	"os/signal"
-	"syscall"
 
-	"github.com/spf13/rotkey/cmd"
+	"github.com/spf13/keymaker/cmd"
 )
 
 func main() {
 	os.Exit(run())
 }
 
-// run owns every defer; os.Exit skips them, so main must not return before
+// run owns every defer; os.Exit skips them, so main must not exit before
 // stop has fired.
 func run() int {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := cmd.SignalContext(context.Background())
 	defer stop()
-
-	if err := cmd.NewRootCmd().ExecuteContext(ctx); err != nil {
-		fmt.Fprintln(os.Stderr, "rotkey:", err)
-		return 1
-	}
-	return 0
+	return cmd.Run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
 }

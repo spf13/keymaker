@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/spf13/rotkey/secret"
+	"github.com/spf13/keymaker/secret"
 )
 
 // Format is the line shape a key was found in.
@@ -25,8 +25,17 @@ const (
 )
 
 var (
-	// ErrMissingKey is returned when the key is absent and --add is not set.
+	// ErrMissingKey is returned when an update names a key the file lacks.
 	ErrMissingKey = errors.New("key not found")
+	// ErrInvalidKey is returned for a key name no format can carry.
+	ErrInvalidKey = errors.New("invalid key")
+	// ErrKeyExists is returned when a create names a key the file has.
+	ErrKeyExists = errors.New("key already exists")
+	// ErrUnparsable is returned for a line that looks like an assignment
+	// but cannot be fully understood; keymaker refuses to rewrite around it.
+	ErrUnparsable = errors.New("unsupported line")
+	// ErrUnencodable is returned for a value no quoting style can carry.
+	ErrUnencodable = errors.New("value cannot be encoded")
 	// ErrDuplicateKey is returned when the key appears more than once.
 	ErrDuplicateKey = errors.New("duplicate key")
 )
@@ -64,7 +73,7 @@ type assign struct {
 // ValidateKey reports whether key is a valid dotenv/systemd key.
 func ValidateKey(key string) error {
 	if key == "" {
-		return errors.New("empty key")
+		return fmt.Errorf("%w: empty", ErrInvalidKey)
 	}
 	for i := range len(key) {
 		c := key[i]
@@ -72,7 +81,7 @@ func ValidateKey(key string) error {
 		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c == '_':
 		case c >= '0' && c <= '9' && i > 0:
 		default:
-			return fmt.Errorf("invalid key %q: use letters, digits and underscores", key)
+			return fmt.Errorf("%w %q: use letters, digits and underscores, not starting with a digit", ErrInvalidKey, key)
 		}
 	}
 	return nil
@@ -121,7 +130,7 @@ func (d *Document) Bytes() []byte {
 
 // parseLine recognizes dotenv, export and systemd assignments. ok is false
 // for lines that hold no assignment; err is non-nil for lines that look like
-// one but cannot be parsed, which is treated as fatal: rotkey refuses to
+// one but cannot be parsed, which is treated as fatal: keymaker refuses to
 // rewrite a file whose lines it does not fully understand.
 func parseLine(text string) (a assign, ok bool, err error) {
 	switch {
@@ -131,14 +140,14 @@ func parseLine(text string) (a assign, ok bool, err error) {
 			// A quoted Environment= wrapper holds exactly one assignment:
 			// scan for the FIRST closing quote, honoring backslash escapes.
 			// Anything but whitespace after it means several assignments
-			// (Environment="A=1" "B=2"), which rotkey refuses rather than
+			// (Environment="A=1" "B=2"), which keymaker refuses rather than
 			// silently rewriting only the first one.
 			end := closingQuote(rest, '"')
 			if end <= 0 {
-				return a, false, errors.New("unterminated quoted Environment= line")
+				return a, false, fmt.Errorf("%w: unterminated quoted Environment= line", ErrUnparsable)
 			}
 			if strings.TrimSpace(rest[end+1:]) != "" {
-				return a, false, errors.New("quoted Environment= line with more than one assignment is not supported")
+				return a, false, fmt.Errorf("%w: quoted Environment= line with more than one assignment", ErrUnparsable)
 			}
 			k, kok, kerr := splitKV(rest[1:end])
 			if kerr != nil {
@@ -157,9 +166,9 @@ func parseLine(text string) (a assign, ok bool, err error) {
 			return k, true, nil
 		}
 		// An unquoted Environment= line splits on whitespace into several
-		// assignments; rotkey only rewrites lines with exactly one.
+		// assignments; keymaker only rewrites lines with exactly one.
 		if strings.ContainsAny(strings.TrimRight(rest, " \t"), " \t") {
-			return a, false, errors.New("Environment= line with several assignments is not supported")
+			return a, false, fmt.Errorf("%w: Environment= line with several assignments", ErrUnparsable)
 		}
 		k, kok, kerr := splitKV(rest)
 		if kerr != nil {
@@ -216,12 +225,12 @@ func splitKV(s string) (a assign, ok bool, err error) {
 	if q := rest[0]; q == '"' || q == '\'' {
 		end := closingQuote(rest, q)
 		if end <= 0 {
-			return a, false, fmt.Errorf("cannot parse quoted value of %s", key)
+			return a, false, fmt.Errorf("%w: cannot parse quoted value of %s", ErrUnparsable, key)
 		}
 		after := rest[end+1:]
 		trimmedAfter := strings.TrimLeft(after, " \t")
 		if trimmedAfter != "" && trimmedAfter[0] != '#' {
-			return a, false, fmt.Errorf("unexpected text after quoted value of %s", key)
+			return a, false, fmt.Errorf("%w: unexpected text after quoted value of %s", ErrUnparsable, key)
 		}
 		a.quote = q
 		a.value = rest[1:end]
@@ -256,7 +265,7 @@ func closingQuote(s string, q byte) int {
 
 // commentStart finds a '#' that starts an inline comment: one preceded by
 // whitespace. A '#' at the very start of the value region is part of the
-// value, so render and parse agree on files rotkey itself wrote.
+// value, so render and parse agree on files keymaker itself wrote.
 func commentStart(s string) int {
 	for i := 1; i < len(s); i++ {
 		if s[i] == '#' && (s[i-1] == ' ' || s[i-1] == '\t') {
@@ -323,23 +332,63 @@ func (d *Document) Set(key string, v secret.Value, add bool) (bool, error) {
 // Lookup reports whether key is present and whether its value is non-empty.
 // It never returns the value itself.
 func (d *Document) Lookup(key string) (present, nonEmpty bool, err error) {
-	found := false
+	k, err := d.Find(key)
+	if err != nil {
+		return k.Line > 0, false, err
+	}
+	return k.Line > 0, k.Line > 0 && !k.Empty, nil
+}
+
+// Key describes one assignment without its value.
+type Key struct {
+	Name string
+	// Line is the 1-based line number; 0 means the key is absent.
+	Line  int
+	Empty bool
+}
+
+// Find locates key. A missing key returns a zero Line and no error; a key
+// that appears twice returns ErrDuplicateKey.
+func (d *Document) Find(key string) (Key, error) {
+	keys, err := d.Keys()
+	if err != nil {
+		return Key{Name: key}, err
+	}
+	var found Key
+	var at []int
+	for _, k := range keys {
+		if k.Name == key {
+			at = append(at, k.Line-1)
+			found = k
+		}
+	}
+	if len(at) > 1 {
+		return found, fmt.Errorf("%w: %s appears on lines %s", ErrDuplicateKey, key, lineNumbers(at))
+	}
+	if len(at) == 0 {
+		return Key{Name: key}, nil
+	}
+	return found, nil
+}
+
+// Keys lists every assignment in file order, duplicates included. It never
+// returns values.
+func (d *Document) Keys() ([]Key, error) {
+	var keys []Key
 	for i, l := range d.lines {
 		a, ok, err := parseLine(l.text)
 		if err != nil {
-			return false, false, fmt.Errorf("line %d: %w", i+1, err)
+			return nil, fmt.Errorf("line %d: %w", i+1, err)
 		}
-		if !ok || a.key != key {
-			continue
+		if ok {
+			keys = append(keys, Key{Name: a.key, Line: i + 1, Empty: a.value == ""})
 		}
-		if found {
-			return true, false, fmt.Errorf("%w: %s", ErrDuplicateKey, key)
-		}
-		found = true
-		nonEmpty = a.value != ""
 	}
-	return found, nonEmpty, nil
+	return keys, nil
 }
+
+// Lines reports how many lines the document has.
+func (d *Document) Lines() int { return len(d.lines) }
 
 // format guesses the line shape for a newly added key: systemd if the file
 // has any Environment= lines, then export, then plain dotenv.
@@ -384,7 +433,7 @@ func (a assign) encode(v secret.Value) (string, error) {
 func encodeValue(v secret.Value, format Format, outer bool, origQuote byte) (string, error) {
 	s := string(v.Bytes())
 	if strings.ContainsAny(s, "\n\r") {
-		return "", errors.New("value must not contain a newline")
+		return "", fmt.Errorf("%w: it contains a newline", ErrUnencodable)
 	}
 	if format == Systemd {
 		// systemd expands % specifiers (%h, %n, ...) in unit file values;
@@ -412,7 +461,7 @@ func encodeValue(v secret.Value, format Format, outer bool, origQuote byte) (str
 	case !strings.ContainsRune(s, '$'):
 		return `"` + escapeDouble(s) + `"`, nil
 	default:
-		return "", errors.New(`value contains both a single quote and a dollar sign; no quoting style encodes it safely`)
+		return "", fmt.Errorf("%w: it contains both a single quote and a dollar sign, which no quoting style carries safely", ErrUnencodable)
 	}
 }
 

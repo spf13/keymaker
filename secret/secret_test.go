@@ -1,9 +1,11 @@
 package secret
 
 import (
+	"context"
 	"encoding/base64"
 
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -115,10 +117,35 @@ func TestPromptRefusesWithoutTerminal(t *testing.T) {
 		t.Skipf("cannot open a non-terminal file: %v", err)
 	}
 	defer devNull.Close()
-	if _, err := Prompt("KEY", devNull, nil); err == nil {
+	if _, err := Prompt(context.Background(), "KEY", devNull, nil); err == nil {
 		t.Fatal("Prompt on a non-terminal succeeded, want refusal")
 	}
-	if _, err := Prompt("KEY", nil, nil); err == nil {
+	if _, err := Prompt(context.Background(), "KEY", nil, nil); err == nil {
 		t.Fatal("Prompt with no stdin file succeeded, want refusal")
+	}
+}
+
+func TestParseSource(t *testing.T) {
+	good := map[string]Source{
+		"":                    {Kind: FromPrompt},
+		"prompt":              {Kind: FromPrompt},
+		"-":                   {Kind: FromStdinPipe},
+		"op://Prod/api/key":   {Kind: FromOnePassword, Ref: "op://Prod/api/key"},
+		"op://Prod/api/s/key": {Kind: FromOnePassword, Ref: "op://Prod/api/s/key"},
+		"random":              {Kind: FromRandom, Gen: "hex"},
+		"random:base64":       {Kind: FromRandom, Gen: "base64"},
+		"random:hex:16":       {Kind: FromRandom, Gen: "hex:16"},
+		"random:base64:48":    {Kind: FromRandom, Gen: "base64:48"},
+	}
+	for spec, want := range good {
+		got, err := ParseSource(spec)
+		if err != nil || got != want {
+			t.Errorf("ParseSource(%q) = %+v, %v; want %+v", spec, got, err, want)
+		}
+	}
+	for _, bad := range []string{"stdin", "hex:32", "random:rot13", "random:hex:0", "random:hex:9999", "op://onlyvault", "file.txt"} {
+		if _, err := ParseSource(bad); !errors.Is(err, ErrBadSpec) {
+			t.Errorf("ParseSource(%q) error = %v, want ErrBadSpec", bad, err)
+		}
 	}
 }

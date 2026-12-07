@@ -1,5 +1,5 @@
 /bin/
-/rotkey
+/keymaker
 dist/
 # roborev snapshots
 /.roborev/

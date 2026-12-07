@@ -1,11 +1,11 @@
-BIN      ?= rotkey
+BIN      ?= keymaker
 VERSION  ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 GOFLAGS  ?=
 
 .PHONY: build test race vet fmt cross clean
 
 build:
-	go build -trimpath -ldflags "-s -w -X github.com/spf13/rotkey/cmd.version=$(VERSION)" -o $(BIN) .
+	go build -trimpath -ldflags "-s -w -X github.com/spf13/keymaker/cmd.version=$(VERSION)" -o $(BIN) .
 
 test:
 	go test ./...

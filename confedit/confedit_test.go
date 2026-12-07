@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/spf13/rotkey/secret"
+	"github.com/spf13/keymaker/secret"
 )
 
 func TestSet(t *testing.T) {

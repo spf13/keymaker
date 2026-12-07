@@ -2,6 +2,7 @@ package secret
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
@@ -15,22 +16,56 @@ import (
 	"golang.org/x/term"
 )
 
-// Prompt reads the secret from a hidden terminal prompt. It refuses to run
-// without a TTY so it can never fall back to echoing input.
-func Prompt(key string, in *os.File, out io.Writer) (Value, error) {
+var (
+	// ErrNoTerminal means a hidden prompt was needed but there is no
+	// terminal to show it on.
+	ErrNoTerminal = errors.New("hidden prompt needs a terminal")
+	// ErrEmpty means the source produced an empty value; keymaker refuses
+	// to blank a key.
+	ErrEmpty = errors.New("empty value")
+	// ErrBadSpec means a value-source or 1Password reference is malformed.
+	ErrBadSpec = errors.New("bad value spec")
+)
+
+// Prompt reads the secret from a hidden terminal prompt written to out. It
+// refuses to run without a TTY so it can never fall back to echoing input.
+// When ctx is canceled (Ctrl+C) it restores the terminal before returning,
+// so echo is never left off.
+func Prompt(ctx context.Context, key string, in *os.File, out io.Writer) (Value, error) {
 	if in == nil || !term.IsTerminal(int(in.Fd())) {
-		return Value{}, errors.New("hidden prompt needs a terminal; use --stdin, --generate, or --from-op")
+		return Value{}, ErrNoTerminal
+	}
+	fd := int(in.Fd())
+	state, err := term.GetState(fd)
+	if err != nil {
+		return Value{}, fmt.Errorf("reading terminal state: %w", err)
 	}
 	fmt.Fprintf(out, "Value for %s (input hidden): ", key)
-	b, err := term.ReadPassword(int(in.Fd()))
+	type result struct {
+		b   []byte
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		b, err := term.ReadPassword(fd)
+		done <- result{b, err}
+	}()
+	var r result
+	select {
+	case r = <-done:
+	case <-ctx.Done():
+		_ = term.Restore(fd, state)
+		fmt.Fprintln(out)
+		return Value{}, context.Cause(ctx)
+	}
 	fmt.Fprintln(out)
-	if err != nil {
-		return Value{}, fmt.Errorf("reading hidden input: %w", err)
+	if r.err != nil {
+		return Value{}, fmt.Errorf("reading hidden input: %w", r.err)
 	}
-	if len(b) == 0 {
-		return Value{}, errors.New("empty value; refusing to blank the key")
+	if len(r.b) == 0 {
+		return Value{}, fmt.Errorf("%w; refusing to blank the key", ErrEmpty)
 	}
-	return Value{b: b}, nil
+	return Value{b: r.b}, nil
 }
 
 // FromStdin reads the secret from r, stripping one trailing line ending.
@@ -42,7 +77,7 @@ func FromStdin(r io.Reader) (Value, error) {
 	b = bytes.TrimSuffix(b, []byte("\n"))
 	b = bytes.TrimSuffix(b, []byte("\r"))
 	if len(b) == 0 {
-		return Value{}, errors.New("empty value on stdin")
+		return Value{}, fmt.Errorf("%w on stdin", ErrEmpty)
 	}
 	return Value{b: b}, nil
 }
@@ -68,23 +103,23 @@ func Generate(spec string) (Value, error) {
 
 func parseGenerate(spec string) (alg string, n int, err error) {
 	if spec == "" {
-		return "", 0, errors.New("empty --generate spec; use hex:32 or base64:32")
+		return "", 0, fmt.Errorf("%w: empty encoding; use hex or base64", ErrBadSpec)
 	}
 	alg, size, hasSize := strings.Cut(spec, ":")
 	switch alg {
 	case "hex", "base64":
 	default:
-		return "", 0, fmt.Errorf("--generate: unknown encoding %q; use hex:N or base64:N", alg)
+		return "", 0, fmt.Errorf("%w: unknown encoding %q; use hex or base64", ErrBadSpec, alg)
 	}
 	if !hasSize || size == "" {
 		return alg, 32, nil
 	}
 	n, err = strconv.Atoi(size)
 	if err != nil || n <= 0 {
-		return "", 0, fmt.Errorf("--generate: bad byte count %q", size)
+		return "", 0, fmt.Errorf("%w: bad byte count %q", ErrBadSpec, size)
 	}
 	if n > 1024 {
-		return "", 0, errors.New("--generate: byte count over 1024")
+		return "", 0, fmt.Errorf("%w: byte count over 1024", ErrBadSpec)
 	}
 	return alg, n, nil
 }

@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,15 +19,29 @@ import (
 	"strings"
 	"time"
 
-	"github.com/spf13/rotkey/secret"
+	"github.com/spf13/keymaker/secret"
 )
 
 // backupPrefix and backupStamp format backup names as
-// FILE.bak-rotkey-<UTC timestamp>.
+// FILE.bak-keymaker-<UTC timestamp>.
 const (
-	backupPrefix = ".bak-rotkey-"
+	backupPrefix = ".bak-keymaker-"
 	backupStamp  = "20060102T150405.000000000Z"
 )
+
+var (
+	// ErrAuth means ssh could not authenticate to the host.
+	ErrAuth = errors.New("ssh authentication failed")
+	// ErrUnreachable means ssh could not reach the host. It is worth a retry.
+	ErrUnreachable = errors.New("host unreachable")
+	// ErrBadTarget means the target spec cannot name a file.
+	ErrBadTarget = errors.New("bad target")
+	// ErrBadUnit means a systemd unit name has characters it cannot carry.
+	ErrBadUnit = errors.New("bad unit name")
+)
+
+// waitDelay bounds how long a canceled subprocess may hold its pipes open.
+const waitDelay = 5 * time.Second
 
 // Target is a config file: a local path, or host:path for a file on a POSIX
 // host reached with the system ssh.
@@ -39,7 +54,7 @@ type Target struct {
 // colon is a Windows drive, not a host: C:\secrets.env stays local.
 func Parse(spec string) (Target, error) {
 	if spec == "" {
-		return Target{}, errors.New("empty target")
+		return Target{}, fmt.Errorf("%w: empty", ErrBadTarget)
 	}
 	host, path, remote := splitRemote(spec)
 	if !remote {
@@ -49,7 +64,7 @@ func Parse(spec string) (Target, error) {
 		return Target{}, err
 	}
 	if path == "" {
-		return Target{}, errors.New("remote target needs a path after ':'")
+		return Target{}, fmt.Errorf("%w: %q needs a path after ':'", ErrBadTarget, spec)
 	}
 	return Target{host: host, path: path}, nil
 }
@@ -99,7 +114,7 @@ var hostRE = regexp.MustCompile(`^(?:[A-Za-z0-9_][A-Za-z0-9_.@-]*@\[[0-9A-Fa-f:.
 
 func validHost(host string) error {
 	if !hostRE.MatchString(host) {
-		return fmt.Errorf("bad host %q in target", host)
+		return fmt.Errorf("%w: host %q", ErrBadTarget, host)
 	}
 	return nil
 }
@@ -191,12 +206,23 @@ func (t Target) Write(ctx context.Context, data []byte, mode os.FileMode) error 
 	if !t.Remote() {
 		return writeLocal(t.path, data, mode)
 	}
-	cmd := "cat > " + shQuote(t.path)
-	if mode != 0 {
-		cmd += " && chmod " + strconv.FormatUint(uint64(mode.Perm()), 8) + " " + shQuote(t.path)
-	}
-	_, err := t.sshStdin(ctx, cmd, data)
+	_, err := t.sshStdin(ctx, remoteWriteCmd(t.path, len(data), mode), data)
 	return err
+}
+
+// remoteWriteCmd stages the new bytes in a mode-600 temp file next to path,
+// checks that every byte arrived, and only then copies them over path with
+// `cat >`, which keeps the file's owner and inode. A dropped connection
+// therefore never truncates the live file: the network transfer finishes
+// before the file is touched. The temp file is removed on every exit.
+func remoteWriteCmd(path string, size int, mode os.FileMode) string {
+	cmd := "umask 077; f=" + shQuote(path) +
+		`; t=$(mktemp "$(dirname -- "$f")/.keymaker.XXXXXX") || exit 1; trap 'rm -f -- "$t"' EXIT; ` +
+		`cat > "$t" && [ "$(wc -c < "$t" | tr -d ' ')" = ` + strconv.Itoa(size) + ` ] && cat -- "$t" > "$f"`
+	if mode != 0 {
+		cmd += " && chmod " + strconv.FormatUint(uint64(mode.Perm()), 8) + ` -- "$f"`
+	}
+	return cmd
 }
 
 func writeLocal(path string, data []byte, mode os.FileMode) error {
@@ -205,7 +231,7 @@ func writeLocal(path string, data []byte, mode os.FileMode) error {
 		real = resolved
 	}
 	dir := filepath.Dir(real)
-	tmp, err := os.CreateTemp(dir, ".rotkey-*")
+	tmp, err := os.CreateTemp(dir, ".keymaker-*")
 	if err != nil {
 		return fmt.Errorf("creating temp file in %s: %w", dir, err)
 	}
@@ -244,7 +270,7 @@ func (t Target) backupName(now time.Time) string {
 	return t.path + backupPrefix + now.UTC().Format(backupStamp)
 }
 
-// Backup writes data to a fresh FILE.bak-rotkey-<UTC timestamp> with mode 600.
+// Backup writes data to a fresh FILE.bak-keymaker-<UTC timestamp> with mode 600.
 // It never overwrites an existing backup: a collision with an existing name
 // gets a -N suffix.
 func (t Target) Backup(ctx context.Context, data []byte) (string, error) {
@@ -318,13 +344,17 @@ func (t Target) Backups(ctx context.Context) ([]string, error) {
 // output of systemctl is-active.
 func (t Target) Restart(ctx context.Context, unit string) (string, error) {
 	if !unitRE.MatchString(unit) {
-		return "", fmt.Errorf("bad unit name %q", unit)
+		return "", fmt.Errorf("%w: %q", ErrBadUnit, unit)
 	}
 	if !t.Remote() {
-		if out, err := exec.CommandContext(ctx, "systemctl", "restart", unit).CombinedOutput(); err != nil {
+		restart := exec.CommandContext(ctx, "systemctl", "restart", unit)
+		restart.WaitDelay = waitDelay
+		if out, err := restart.CombinedOutput(); err != nil {
 			return "", fmt.Errorf("systemctl restart %s: %w: %s", unit, err, strings.TrimSpace(string(out)))
 		}
-		out, err := exec.CommandContext(ctx, "systemctl", "is-active", unit).Output()
+		active := exec.CommandContext(ctx, "systemctl", "is-active", unit)
+		active.WaitDelay = waitDelay
+		out, err := active.Output()
 		if err != nil && len(out) == 0 {
 			return "", fmt.Errorf("systemctl is-active %s: %w", unit, err)
 		}
@@ -345,6 +375,7 @@ func (t Target) ssh(ctx context.Context, remote string) ([]byte, error) {
 
 func (t Target) sshStdin(ctx context.Context, remote string, data []byte) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", t.host, remote)
+	cmd.WaitDelay = waitDelay
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -352,14 +383,42 @@ func (t Target) sshStdin(ctx context.Context, remote string, data []byte) ([]byt
 		cmd.Stdin = bytes.NewReader(data)
 	}
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("ssh %s: %w: %s", t.host, err, scrubRemoteDiag(stderr.Bytes(), data))
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("ssh %s: %w", t.host, ctxErr)
+		}
+		diag := scrubRemoteDiag(stderr.Bytes(), data)
+		return nil, fmt.Errorf("ssh %s: %w: %s", t.host, classifySSH(err, diag), diag)
 	}
 	return stdout.Bytes(), nil
 }
 
+// classifySSH maps an ssh failure to a sentinel the CLI turns into an exit
+// code. ssh itself exits 255 on connection and authentication failures;
+// any other status is the remote command's own.
+func classifySSH(err error, diag string) error {
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		// ssh could not even start (not installed, not on PATH).
+		return err
+	}
+	if exit.ExitCode() == 255 {
+		if strings.Contains(diag, "Permission denied") || strings.Contains(diag, "Host key verification failed") {
+			return ErrAuth
+		}
+		return ErrUnreachable
+	}
+	switch {
+	case strings.Contains(diag, "No such file or directory"):
+		return fs.ErrNotExist
+	case strings.Contains(diag, "Permission denied"), strings.Contains(diag, "Operation not permitted"):
+		return fs.ErrPermission
+	}
+	return err
+}
+
 // scrubRemoteDiag strips the piped file content from ssh diagnostics before
 // they reach an error message: a chatty remote must not be able to echo the
-// secret back through rotkey's own output.
+// secret back through keymaker's own output.
 func scrubRemoteDiag(stderr, data []byte) string {
 	// The whole piped file, then each line of it, so a remote that echoes
 	// back only a fragment (say the KEY=value line) is covered too.

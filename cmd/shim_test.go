@@ -2,34 +2,41 @@ package cmd_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
-	"github.com/spf13/rotkey/cmd"
+	"github.com/spf13/keymaker/cmd"
 )
 
-// The test binary re-execs itself to play the parts of the tools rotkey shells
+// The test binary re-execs itself to play the parts of the tools keymaker shells
 // out to (ssh, op, the clipboard helpers) and to run the real CLI under a
 // pty. TestMain dispatches on envRole before running any test.
 
 const (
-	envRole      = "ROTKEY_TEST_ROLE"
+	envRole      = "KEYMAKER_TEST_ROLE"
 	roleShim     = "shim"
 	roleCLI      = "cli"
-	envShimLog   = "ROTKEY_TEST_SHIM_LOG"
-	envRemoteDir = "ROTKEY_TEST_REMOTE_DIR"
-	envOpValue   = "ROTKEY_TEST_OP_VALUE"
-	envOpItem    = "ROTKEY_TEST_OP_ITEM"
-	envOpEditOut = "ROTKEY_TEST_OP_EDIT_OUT"
-	envClipOut   = "ROTKEY_TEST_CLIP_OUT"
-	envCLIArgs   = "ROTKEY_TEST_ARGS"
+	envShimLog   = "KEYMAKER_TEST_SHIM_LOG"
+	envRemoteDir = "KEYMAKER_TEST_REMOTE_DIR"
+	envOpValue   = "KEYMAKER_TEST_OP_VALUE"
+	envOpItem    = "KEYMAKER_TEST_OP_ITEM"
+	envOpEditOut = "KEYMAKER_TEST_OP_EDIT_OUT"
+	envClipOut   = "KEYMAKER_TEST_CLIP_OUT"
+	envCLIArgs   = "KEYMAKER_TEST_ARGS"
+	envSSHFail   = "KEYMAKER_TEST_SSH_FAIL"
 )
+
+// remoteWriteRE matches target.remoteWriteCmd: path, byte count, mode.
+var remoteWriteRE = regexp.MustCompile(`^umask 077; f=('(?:[^']|'\\'')*'); t=\$\(mktemp .* = ([0-9]+) \] && cat -- "\$t" > "\$f"(?: && chmod ([0-7]+) -- "\$f")?$`)
 
 // shimCall is one recorded invocation of a fake tool.
 type shimCall struct {
@@ -48,14 +55,12 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+// runCLIProcess is main() for the pty tests: same signal handling, same
+// entry point.
 func runCLIProcess() int {
-	root := cmd.NewRootCmd()
-	root.SetArgs(strings.Fields(os.Getenv(envCLIArgs)))
-	if err := root.Execute(); err != nil {
-		fmt.Fprintln(os.Stderr, "rotkey:", err)
-		return 1
-	}
-	return 0
+	ctx, stop := cmd.SignalContext(context.Background())
+	defer stop()
+	return cmd.Run(ctx, strings.Fields(os.Getenv(envCLIArgs)), os.Stdin, os.Stdout, os.Stderr)
 }
 
 func runShim() int {
@@ -70,7 +75,7 @@ func runShim() int {
 	case "pbcopy", "wl-copy", "xclip", "clip":
 		return shimClip()
 	}
-	fmt.Fprintf(os.Stderr, "rotkey test shim %q: unexpected invocation\n", base)
+	fmt.Fprintf(os.Stderr, "keymaker test shim %q: unexpected invocation\n", base)
 	return 70
 }
 
@@ -113,6 +118,14 @@ func shimSSH(argv []string) int {
 	if len(argv) < 2 {
 		return 64
 	}
+	switch os.Getenv(envSSHFail) {
+	case "auth":
+		fmt.Fprintln(os.Stderr, "user@fakehost: Permission denied (publickey).")
+		return 255
+	case "unreachable":
+		fmt.Fprintln(os.Stderr, "ssh: connect to host fakehost port 22: Connection refused")
+		return 255
+	}
 	remote := argv[len(argv)-1]
 	switch {
 	case strings.HasPrefix(remote, "if [ -e ") && strings.HasSuffix(remote, " ]; then echo y; fi"):
@@ -124,9 +137,18 @@ func shimSSH(argv []string) int {
 		}
 		return 0
 	case strings.HasPrefix(remote, "cat -- "):
-		data, err := os.ReadFile(remoteToLocal(unshQuote(strings.TrimPrefix(remote, "cat -- "))))
+		name := unshQuote(strings.TrimPrefix(remote, "cat -- "))
+		data, err := os.ReadFile(remoteToLocal(name))
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "cat:", err)
+			// Speak POSIX cat's own words, which keymaker classifies.
+			switch {
+			case os.IsNotExist(err):
+				fmt.Fprintf(os.Stderr, "cat: %s: No such file or directory\n", name)
+			case os.IsPermission(err):
+				fmt.Fprintf(os.Stderr, "cat: %s: Permission denied\n", name)
+			default:
+				fmt.Fprintln(os.Stderr, "cat:", err)
+			}
 			return 1
 		}
 		_, _ = os.Stdout.Write(data)
@@ -149,31 +171,37 @@ func shimSSH(argv []string) int {
 		}
 		return exitOnErr(f.Close())
 
-	case strings.HasPrefix(remote, "cat > ") && os.Getenv("ROTKEY_TEST_ECHO_STDERR") == "1":
-		// A misbehaving remote that echoes its stdin back on stderr: rotkey
-		// must scrub it before printing any error.
-		data, _ := io.ReadAll(os.Stdin)
-		_, _ = os.Stderr.Write(data)
-		return 1
-
-	case strings.HasPrefix(remote, "cat > ") && os.Getenv("ROTKEY_TEST_ECHO_STDERR") == "line":
-		// A remote that echoes only the line carrying the secret.
-		data, _ := io.ReadAll(os.Stdin)
-		for _, line := range bytes.Split(data, []byte("\n")) {
-			if bytes.HasPrefix(line, []byte("KEY=")) {
-				_, _ = os.Stderr.Write(line)
-			}
-		}
-		return 1
-
-	case strings.HasPrefix(remote, "cat > "):
-		rest := strings.TrimPrefix(remote, "cat > ")
-		pathPart, chmodPart, hasChmod := strings.Cut(rest, " && chmod ")
-		target := remoteToLocal(unshQuote(pathPart))
+	case remoteWriteRE.MatchString(remote):
+		// The staged write: stdin goes to a temp file, its size is checked,
+		// then it is copied over the target.
+		m := remoteWriteRE.FindStringSubmatch(remote)
 		data, err := io.ReadAll(os.Stdin)
 		if err != nil {
 			return 1
 		}
+		switch os.Getenv("KEYMAKER_TEST_ECHO_STDERR") {
+		case "1":
+			// A misbehaving remote that echoes its stdin back on stderr:
+			// keymaker must scrub it before printing any error.
+			_, _ = os.Stderr.Write(data)
+			return 1
+		case "line":
+			// A remote that echoes only the line carrying the secret.
+			for _, line := range bytes.Split(data, []byte("\n")) {
+				if bytes.HasPrefix(line, []byte("KEY=")) {
+					_, _ = os.Stderr.Write(line)
+				}
+			}
+			return 1
+		case "short":
+			// The connection dropped mid-transfer: the size check fails and
+			// the live file must not be touched.
+			data = data[:len(data)/2]
+		}
+		if want, _ := strconv.Atoi(m[2]); want != len(data) {
+			return 1
+		}
+		target := remoteToLocal(unshQuote(m[1]))
 		f, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "write:", err)
@@ -186,11 +214,9 @@ func shimSSH(argv []string) int {
 		if err := f.Close(); err != nil {
 			return 1
 		}
-		if hasChmod {
-			perm, rest2, _ := strings.Cut(chmodPart, " ")
-			_ = rest2
+		if m[3] != "" {
 			var mode uint64
-			if _, err := fmt.Sscanf(perm, "%o", &mode); err != nil {
+			if _, err := fmt.Sscanf(m[3], "%o", &mode); err != nil {
 				return 1
 			}
 			if err := os.Chmod(target, os.FileMode(mode)); err != nil {
@@ -228,7 +254,7 @@ func shimSSH(argv []string) int {
 		fmt.Fprintln(os.Stdout, "active")
 		return 0
 	}
-	fmt.Fprintf(os.Stderr, "rotkey ssh shim: unknown command %q\n", remote)
+	fmt.Fprintf(os.Stderr, "keymaker ssh shim: unknown command %q\n", remote)
 	return 64
 }
 
@@ -252,7 +278,7 @@ func shimOp(argv []string) int {
 		}
 		return exitOnErr(os.WriteFile(os.Getenv(envOpEditOut), data, 0o600))
 	}
-	fmt.Fprintf(os.Stderr, "rotkey op shim: unknown invocation %q\n", argv)
+	fmt.Fprintf(os.Stderr, "keymaker op shim: unknown invocation %q\n", argv)
 	return 64
 }
 

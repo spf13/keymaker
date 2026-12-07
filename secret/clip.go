@@ -8,7 +8,14 @@ import (
 	"io"
 	"os/exec"
 	"runtime"
+	"time"
 )
+
+// waitDelay bounds how long a canceled subprocess may hold its pipes open.
+const waitDelay = 5 * time.Second
+
+// ErrNoClipboard means no clipboard tool is installed.
+var ErrNoClipboard = errors.New("no clipboard tool found (wl-copy or xclip)")
 
 // Clip copies the value to the system clipboard. The value reaches the
 // clipboard tool on stdin, never as an argument.
@@ -18,6 +25,7 @@ func Clip(ctx context.Context, v Value) error {
 		return err
 	}
 	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.WaitDelay = waitDelay
 	cmd.Stdin = bytes.NewReader(v.Bytes())
 	cmd.Stdout = io.Discard
 	var stderr bytes.Buffer
@@ -41,6 +49,13 @@ func clipCommand() (string, []string, error) {
 		if p, err := exec.LookPath("xclip"); err == nil {
 			return p, []string{"-selection", "clipboard"}, nil
 		}
-		return "", nil, errors.New("no clipboard tool found; install wl-clipboard (Wayland) or xclip (X11)")
+		return "", nil, ErrNoClipboard
 	}
+}
+
+// ClipAvailable reports whether Clip can find a clipboard tool, without
+// touching the clipboard.
+func ClipAvailable() error {
+	_, _, err := clipCommand()
+	return err
 }

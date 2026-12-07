@@ -11,12 +11,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/creack/pty"
+	"golang.org/x/term"
 )
 
 // lockedBuffer is a bytes.Buffer that one goroutine fills from a pty while
@@ -50,7 +53,7 @@ func TestPromptHiddenOnPty(t *testing.T) {
 	child := exec.Command(os.Args[0])
 	child.Env = append(os.Environ(),
 		envRole+"="+roleCLI,
-		envCLIArgs+"=set "+path+" KEY",
+		envCLIArgs+"=keys update KEY -f "+path,
 	)
 	master, err := pty.Start(child)
 	if err != nil {
@@ -101,5 +104,73 @@ func TestPromptHiddenOnPty(t *testing.T) {
 	}
 	if string(data) != "KEY="+sentinel+"\n" {
 		t.Errorf("file = %q, want the typed value", data)
+	}
+}
+
+// TestPromptCtrlC: Ctrl+C at the hidden prompt exits 130, restores the
+// terminal, and leaves the file alone.
+func TestPromptCtrlC(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "app.env")
+	if err := os.WriteFile(path, []byte("KEY=old\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Keep the slave side open here so its terminal state can be compared
+	// before and after the child runs.
+	master, slave, err := pty.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer master.Close()
+	defer slave.Close()
+	before, err := term.GetState(int(slave.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := exec.Command(os.Args[0])
+	child.Env = append(os.Environ(), envRole+"="+roleCLI, envCLIArgs+"=keys update KEY -f "+path)
+	child.Stdin, child.Stdout, child.Stderr = slave, slave, slave
+	child.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	var out lockedBuffer
+	go func() { _, _ = io.Copy(&out, master) }()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for !strings.Contains(out.String(), "input hidden") {
+		if time.Now().After(deadline) {
+			_ = child.Process.Kill()
+			t.Fatalf("prompt never appeared; output so far: %q", out.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Half a secret, then Ctrl+C (the pty's VINTR sends SIGINT).
+	if _, err := io.WriteString(master, "partial\x03"); err != nil {
+		t.Fatal(err)
+	}
+	waited := make(chan error, 1)
+	go func() { waited <- child.Wait() }()
+	select {
+	case <-waited:
+	case <-time.After(10 * time.Second):
+		_ = child.Process.Kill()
+		t.Fatalf("Ctrl+C did not stop the prompt; output: %q", out.String())
+	}
+	if code := child.ProcessState.ExitCode(); code != 130 {
+		t.Errorf("exit = %d, want 130; output %q", code, out.String())
+	}
+	if strings.Contains(out.String(), "partial") {
+		t.Errorf("terminal echoed input: %q", out.String())
+	}
+	if data, _ := os.ReadFile(path); string(data) != "KEY=old\n" {
+		t.Errorf("file changed: %q", data)
+	}
+	after, err := term.GetState(int(slave.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(before, after) {
+		t.Error("terminal state not restored after Ctrl+C (echo may be left off)")
 	}
 }

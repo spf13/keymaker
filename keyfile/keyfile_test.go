@@ -2,14 +2,16 @@ package keyfile
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 
-	"github.com/spf13/rotkey/secret"
-	"github.com/spf13/rotkey/target"
+	"github.com/spf13/keymaker/confedit"
+	"github.com/spf13/keymaker/secret"
+	"github.com/spf13/keymaker/target"
 )
 
 func writeFile(t *testing.T, path, content string, mode os.FileMode) {
@@ -66,7 +68,7 @@ func TestSetLocal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !res.Changed || res.Backup == "" || res.File != path {
+	if !res.Changed() || res.Backup == "" || res.File != path {
 		t.Fatalf("Result = %+v", res)
 	}
 	if got := readFile(t, path); got != "KEY=new\nOTHER=1\n" {
@@ -77,7 +79,7 @@ func TestSetLocal(t *testing.T) {
 		t.Errorf("backup = %q", got)
 	}
 	checkPerm(t, res.Backup, 0o600)
-	if !strings.HasPrefix(filepath.Base(res.Backup), "app.env.bak-rotkey-") {
+	if !strings.HasPrefix(filepath.Base(res.Backup), "app.env.bak-keymaker-") {
 		t.Errorf("backup name = %q", res.Backup)
 	}
 
@@ -117,7 +119,7 @@ func TestSetPreview(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !res.Preview || !res.Changed {
+	if !res.Preview || !res.Changed() {
 		t.Fatalf("Result = %+v", res)
 	}
 	if res.Backup != "" {
@@ -126,7 +128,7 @@ func TestSetPreview(t *testing.T) {
 	if got := readFile(t, path); got != "KEY=old\n" {
 		t.Errorf("preview wrote the file: %q", got)
 	}
-	if matches, _ := filepath.Glob(path + ".bak-rotkey-*"); len(matches) != 0 {
+	if matches, _ := filepath.Glob(path + ".bak-keymaker-*"); len(matches) != 0 {
 		t.Errorf("preview wrote backups: %v", matches)
 	}
 }
@@ -140,7 +142,7 @@ func TestSetUnchanged(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Changed || res.Backup != "" {
+	if res.Changed() || res.Backup != "" {
 		t.Errorf("unchanged value produced %+v", res)
 	}
 }
@@ -153,8 +155,8 @@ func TestSetAdd(t *testing.T) {
 	if _, err := Set(context.Background(), Request{Target: tgt, Key: "KEY", Value: secret.New("v")}); err == nil {
 		t.Fatal("missing key without --add succeeded")
 	}
-	res, err := Set(context.Background(), Request{Target: tgt, Key: "KEY", Value: secret.New("v"), Add: true})
-	if err != nil || !res.Changed {
+	res, err := Set(context.Background(), Request{Target: tgt, Key: "KEY", Value: secret.New("v"), Create: true})
+	if err != nil || !res.Changed() {
 		t.Fatalf("Result = %+v, err = %v", res, err)
 	}
 	if got := readFile(t, path); got != "OTHER=1\nKEY=v\n" {
@@ -197,5 +199,46 @@ func TestCheckLocal(t *testing.T) {
 	}
 	if res.Present || res.NonEmpty {
 		t.Errorf("absent key reported %+v", res)
+	}
+}
+
+func TestCreateAndUpdateContracts(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "app.env")
+	writeFile(t, path, "A=1\nKEY=old\n", 0o600)
+	tgt, _ := target.Parse(path)
+	ctx := context.Background()
+
+	if _, err := Set(ctx, Request{Target: tgt, Key: "KEY", Value: secret.New("v"), Create: true}); !errors.Is(err, confedit.ErrKeyExists) {
+		t.Errorf("create of existing key: err = %v, want ErrKeyExists", err)
+	}
+	if _, err := Set(ctx, Request{Target: tgt, Key: "NEW", Value: secret.New("v")}); !errors.Is(err, confedit.ErrMissingKey) {
+		t.Errorf("update of missing key: err = %v, want ErrMissingKey", err)
+	}
+	if got := readFile(t, path); got != "A=1\nKEY=old\n" {
+		t.Fatalf("refused changes wrote the file: %q", got)
+	}
+	res, err := Set(ctx, Request{Target: tgt, Key: "KEY", Value: secret.New("v")})
+	if err != nil || res.Action != Updated || res.Line != 2 {
+		t.Errorf("update = %+v, %v", res, err)
+	}
+	res, err = Set(ctx, Request{Target: tgt, Key: "NEW", Value: secret.New("n"), Create: true})
+	if err != nil || res.Action != Created || res.Line != 3 {
+		t.Errorf("create = %+v, %v", res, err)
+	}
+	res, err = Set(ctx, Request{Target: tgt, Key: "NEW", Value: secret.New("n")})
+	if err != nil || res.Action != Unchanged || res.Backup != "" {
+		t.Errorf("same value = %+v, %v", res, err)
+	}
+	var steps []string
+	if _, err := Set(ctx, Request{Target: tgt, Key: "NEW", Value: secret.New("S3CRET"), Progress: func(s string) { steps = append(steps, s) }}); err != nil {
+		t.Fatal(err)
+	}
+	if len(steps) != 3 || strings.Contains(strings.Join(steps, " "), "S3CRET") {
+		t.Errorf("progress = %q", steps)
+	}
+	keys, err := List(ctx, tgt)
+	if err != nil || len(keys) != 3 || keys[2].Name != "NEW" {
+		t.Errorf("List = %+v, %v", keys, err)
 	}
 }
