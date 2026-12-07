@@ -128,6 +128,22 @@ func (h *harness) remoteFile(t *testing.T, name, content string, mode os.FileMod
 	return path
 }
 
+// checkPerm asserts POSIX permission bits; skipped on Windows, which only has
+// a read-only bit and reports every writable file as 0666.
+func checkPerm(t *testing.T, path string, want os.FileMode) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != want {
+		t.Errorf("mode of %s = %o, want %o", path, fi.Mode().Perm(), want)
+	}
+}
+
 func opFixture(t *testing.T, dir string) string {
 	t.Helper()
 	item := filepath.Join(dir, "op-item.json")
@@ -339,10 +355,7 @@ func TestSetRemoteOverSSH(t *testing.T) {
 	if string(data) != "KEY=v1\nOTHER=1\n" {
 		t.Errorf("remote file = %q", data)
 	}
-	fi, _ := os.Stat(remotePath)
-	if fi.Mode().Perm() != 0o600 {
-		t.Errorf("remote mode = %o, want 600 (set by the write command)", fi.Mode().Perm())
-	}
+	checkPerm(t, remotePath, 0o600)
 	backups, _ := filepath.Glob(remotePath + ".bak-rotkey-*")
 	if len(backups) != 1 {
 		t.Fatalf("backups = %v", backups)
@@ -351,9 +364,7 @@ func TestSetRemoteOverSSH(t *testing.T) {
 	if string(bak) != "KEY=old\nOTHER=1\n" {
 		t.Errorf("remote backup = %q", bak)
 	}
-	if fi2, _ := os.Stat(backups[0]); fi2.Mode().Perm() != 0o600 {
-		t.Errorf("remote backup mode = %o, want 600", fi2.Mode().Perm())
-	}
+	checkPerm(t, backups[0], 0o600)
 	if !strings.Contains(stdout, "changed: true") {
 		t.Errorf("stdout = %q", stdout)
 	}
@@ -378,7 +389,11 @@ func TestCheckRemote(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"present: true", "non-empty: true", "mode: 0600", "differs from newest backup: true"} {
+	wants := []string{"present: true", "non-empty: true", "differs from newest backup: true"}
+	if runtime.GOOS != "windows" {
+		wants = append(wants, "mode: 0600")
+	}
+	for _, want := range wants {
 		if !strings.Contains(stdout, want) {
 			t.Errorf("stdout missing %q: %q", want, stdout)
 		}
@@ -456,10 +471,7 @@ func TestKeepModeAndAddFlags(t *testing.T) {
 	if string(data) != "OTHER=1\nKEY=v\n" {
 		t.Errorf("file = %q", data)
 	}
-	fi, _ := os.Stat(path)
-	if fi.Mode().Perm() != 0o640 {
-		t.Errorf("mode = %o, want 640 with --keep-mode", fi.Mode().Perm())
-	}
+	checkPerm(t, path, 0o640)
 }
 
 func TestClipNeedsGenerate(t *testing.T) {

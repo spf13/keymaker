@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -39,6 +40,18 @@ func mode(t *testing.T, path string) os.FileMode {
 	return fi.Mode().Perm()
 }
 
+// checkPerm asserts POSIX permission bits. Windows only has a read-only bit,
+// so every writable file reports 0666 there and mode checks are skipped.
+func checkPerm(t *testing.T, path string, want os.FileMode) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return
+	}
+	if got := mode(t, path); got != want {
+		t.Errorf("mode of %s = %o, want %o", path, got, want)
+	}
+}
+
 func TestSetLocal(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "app.env")
@@ -59,15 +72,11 @@ func TestSetLocal(t *testing.T) {
 	if got := readFile(t, path); got != "KEY=new\nOTHER=1\n" {
 		t.Errorf("file = %q", got)
 	}
-	if got := mode(t, path); got != 0o600 {
-		t.Errorf("file mode = %o, want 600", got)
-	}
+	checkPerm(t, path, 0o600)
 	if got := readFile(t, res.Backup); got != "KEY=old\nOTHER=1\n" {
 		t.Errorf("backup = %q", got)
 	}
-	if got := mode(t, res.Backup); got != 0o600 {
-		t.Errorf("backup mode = %o, want 600", got)
-	}
+	checkPerm(t, res.Backup, 0o600)
 	if !strings.HasPrefix(filepath.Base(res.Backup), "app.env.bak-rotkey-") {
 		t.Errorf("backup name = %q", res.Backup)
 	}
@@ -96,9 +105,7 @@ func TestSetKeepMode(t *testing.T) {
 	if _, err := Set(context.Background(), Request{Target: tgt, Key: "KEY", Value: secret.New("new"), KeepMode: true}); err != nil {
 		t.Fatal(err)
 	}
-	if got := mode(t, path); got != 0o640 {
-		t.Errorf("mode = %o, want 640", got)
-	}
+	checkPerm(t, path, 0o640)
 }
 
 func TestSetPreview(t *testing.T) {
@@ -163,7 +170,7 @@ func TestCheckLocal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !res.Present || !res.NonEmpty || res.Mode != 0o644 || res.Backup != "" {
+	if !res.Present || !res.NonEmpty || res.Backup != "" || (runtime.GOOS != "windows" && res.Mode != 0o644) {
 		t.Fatalf("Result = %+v", res)
 	}
 
@@ -174,7 +181,7 @@ func TestCheckLocal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !res.Present || !res.NonEmpty || res.Mode != 0o600 {
+	if !res.Present || !res.NonEmpty || (runtime.GOOS != "windows" && res.Mode != 0o600) {
 		t.Fatalf("Result = %+v", res)
 	}
 	if res.Backup == "" || !res.DiffersFromBackup {
