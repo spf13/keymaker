@@ -2,5 +2,7 @@
 
 package target
 
-// preserveOwner is a no-op where ownership is not a POSIX uid/gid pair.
-func preserveOwner(_, _ string) {}
+import "os"
+
+// preserveOwnerFile is a no-op where ownership is not a POSIX uid/gid pair.
+func preserveOwnerFile(_ *os.File, _ string) {}

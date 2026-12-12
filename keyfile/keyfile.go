@@ -92,11 +92,28 @@ func Set(ctx context.Context, req Request) (Result, error) {
 	if err := ctx.Err(); err != nil {
 		return res, stopCause(ctx)
 	}
+	// Serialize local read-modify-write rotations targeting the same file so
+	// concurrent callers cannot lose updates. The lock is released before
+	// optional service restarts.
+	var unlock func()
+	if !req.Preview && !req.Target.Remote() {
+		var err error
+		unlock, err = localLocks.lock(ctx, req.Target.Path())
+		if err != nil {
+			return res, stopCause(ctx)
+		}
+		defer func() {
+			if unlock != nil {
+				unlock()
+			}
+		}()
+	}
 	req.progress("reading %s", res.File)
 	cur, err := req.Target.Read(ctx)
 	if err != nil {
 		return res, err
 	}
+	defer clear(cur.Data)
 	res.ModeBefore = cur.Mode
 	res.ModeAfter = cur.Mode
 	doc, err := confedit.Parse(cur.Data)
@@ -153,8 +170,15 @@ func Set(ctx context.Context, req Request) (Result, error) {
 		return res, fmt.Errorf("%w (backup kept at %s)", stopCause(ctx), bak)
 	}
 	req.progress("writing %s", res.File)
-	if err := req.Target.Write(ctx, doc.Bytes(), mode); err != nil {
+	out := doc.Bytes()
+	err = req.Target.Write(ctx, out, mode)
+	clear(out)
+	if err != nil {
 		return res, fmt.Errorf("%w (backup kept at %s)", err, bak)
+	}
+	if unlock != nil {
+		unlock()
+		unlock = nil
 	}
 	if req.Restart != "" {
 		req.progress("restarting %s", req.Restart)
@@ -186,10 +210,14 @@ func Check(ctx context.Context, t target.Target, key string) (CheckResult, error
 	if err := confedit.ValidateKey(key); err != nil {
 		return res, err
 	}
+	if err := ctx.Err(); err != nil {
+		return res, stopCause(ctx)
+	}
 	cur, err := t.Read(ctx)
 	if err != nil {
 		return res, err
 	}
+	defer clear(cur.Data)
 	res.Mode = cur.Mode
 	doc, err := confedit.Parse(cur.Data)
 	if err != nil {
@@ -214,16 +242,21 @@ func Check(ctx context.Context, t target.Target, key string) (CheckResult, error
 	if err != nil {
 		return res, fmt.Errorf("reading backup %s: %w", res.Backup, err)
 	}
+	defer clear(old)
 	res.DiffersFromBackup = !bytes.Equal(cur.Data, old)
 	return res, nil
 }
 
 // List returns the keys in the target file, in file order, without values.
 func List(ctx context.Context, t target.Target) ([]confedit.Key, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, stopCause(ctx)
+	}
 	cur, err := t.Read(ctx)
 	if err != nil {
 		return nil, err
 	}
+	defer clear(cur.Data)
 	doc, err := confedit.Parse(cur.Data)
 	if err != nil {
 		return nil, fmt.Errorf("parsing %s: %w", t, err)

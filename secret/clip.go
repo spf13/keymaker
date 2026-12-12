@@ -24,11 +24,14 @@ func Clip(ctx context.Context, v Value) error {
 	if err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return context.Cause(ctx)
+	}
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.WaitDelay = waitDelay
 	cmd.Stdin = bytes.NewReader(v.Bytes())
 	cmd.Stdout = io.Discard
-	var stderr bytes.Buffer
+	stderr := limitedBuffer{max: maxDiagBytes}
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("%s: %w%s", name, err, diag(stderr.Bytes(), v))

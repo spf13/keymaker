@@ -61,14 +61,17 @@ type assign struct {
 	head string
 	// quote is the quote character around the value: 0, '\'' or '"'.
 	quote byte
-	// outer reports a systemd Environment="KEY=value" line, where the value
-	// sits inside the wrapper's double quotes and must be escaped for them.
-	outer bool
+	// outer reports a systemd Environment="KEY=value" or Environment='KEY=value'
+	// line, where the value sits inside the wrapper's quotes.
+	outer      bool
+	outerQuote byte
 	// value is the raw text between quotes (or the trimmed unquoted text).
 	value string
 	// tail is everything after the value's closing quote.
 	tail string
 }
+
+var doubleEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`)
 
 // ValidateKey reports whether key is a valid dotenv/systemd key.
 func ValidateKey(key string) error {
@@ -90,8 +93,11 @@ func ValidateKey(key string) error {
 func validKey(key string) bool { return ValidateKey(key) == nil }
 
 // Parse splits data into lines, recording CRLF endings without altering
-// anything else.
+// anything else. Files containing NUL bytes are refused as corrupt/binary.
 func Parse(data []byte) (*Document, error) {
+	if bytes.IndexByte(data, 0) >= 0 {
+		return nil, fmt.Errorf("%w: file contains NUL byte", ErrUnparsable)
+	}
 	d := &Document{}
 	if len(data) == 0 {
 		return d, nil
@@ -101,13 +107,25 @@ func Parse(data []byte) (*Document, error) {
 	if finalNewline {
 		text = text[:len(text)-1]
 	}
-	for _, raw := range strings.Split(text, "\n") {
+	d.lines = make([]line, 0, strings.Count(text, "\n")+1)
+	for {
+		nl := strings.IndexByte(text, '\n')
+		var raw string
+		if nl < 0 {
+			raw = text
+		} else {
+			raw = text[:nl]
+		}
 		l := line{text: raw}
-		if strings.HasSuffix(raw, "\r") {
+		if len(raw) > 0 && raw[len(raw)-1] == '\r' {
 			l.crlf = true
 			l.text = raw[:len(raw)-1]
 		}
 		d.lines = append(d.lines, l)
+		if nl < 0 {
+			break
+		}
+		text = text[nl+1:]
 	}
 	d.finalNewline = finalNewline
 	return d, nil
@@ -115,17 +133,30 @@ func Parse(data []byte) (*Document, error) {
 
 // Bytes renders the document back to its original byte shape.
 func (d *Document) Bytes() []byte {
-	var b bytes.Buffer
+	if len(d.lines) == 0 {
+		return nil
+	}
+	total := 0
 	for i, l := range d.lines {
-		b.WriteString(l.text)
+		total += len(l.text)
 		if l.crlf {
-			b.WriteByte('\r')
+			total++
 		}
 		if i < len(d.lines)-1 || d.finalNewline {
-			b.WriteByte('\n')
+			total++
 		}
 	}
-	return b.Bytes()
+	out := make([]byte, 0, total)
+	for i, l := range d.lines {
+		out = append(out, l.text...)
+		if l.crlf {
+			out = append(out, '\r')
+		}
+		if i < len(d.lines)-1 || d.finalNewline {
+			out = append(out, '\n')
+		}
+	}
+	return out
 }
 
 // parseLine recognizes dotenv, export and systemd assignments. ok is false
@@ -135,35 +166,42 @@ func (d *Document) Bytes() []byte {
 func parseLine(text string) (a assign, ok bool, err error) {
 	switch {
 	case strings.HasPrefix(text, "Environment="):
-		rest := text[len("Environment="):]
-		if strings.HasPrefix(rest, `"`) {
+		const envPrefix = "Environment="
+		rest := text[len(envPrefix):]
+		if len(rest) > 0 && (rest[0] == '"' || rest[0] == '\'') {
+			q := rest[0]
 			// A quoted Environment= wrapper holds exactly one assignment:
-			// scan for the FIRST closing quote, honoring backslash escapes.
-			// Anything but whitespace after it means several assignments
-			// (Environment="A=1" "B=2"), which keymaker refuses rather than
-			// silently rewriting only the first one.
-			end := closingQuote(rest, '"')
+			// scan for the FIRST closing quote, honoring backslash escapes
+			// for double quotes. Anything but whitespace after it means
+			// several assignments (Environment="A=1" "B=2"), which keymaker
+			// refuses rather than silently rewriting only the first one.
+			end := closingQuote(rest, q)
 			if end <= 0 {
 				return a, false, fmt.Errorf("%w: unterminated quoted Environment= line", ErrUnparsable)
 			}
 			if strings.TrimSpace(rest[end+1:]) != "" {
 				return a, false, fmt.Errorf("%w: quoted Environment= line with more than one assignment", ErrUnparsable)
 			}
-			k, kok, kerr := splitKV(rest[1:end])
-			if kerr != nil {
-				return a, false, kerr
+			inner := rest[1:end]
+			if strings.ContainsRune(inner, '\r') {
+				return a, false, fmt.Errorf("%w: unexpected carriage return in Environment= line", ErrUnparsable)
 			}
-			if !kok {
+			eq := strings.IndexByte(inner, '=')
+			if eq <= 0 || !validKey(inner[:eq]) {
 				return a, false, nil
 			}
-			k.format = Systemd
-			k.outer = true
-			k.head = `Environment="` + k.head
-			// The whole inner region, including any quotes around the
-			// value, is replaced by the rendered value.
-			k.quote = 0
-			k.tail = `"`
-			return k, true, nil
+			return assign{
+				key:        inner[:eq],
+				format:     Systemd,
+				head:       text[:len(envPrefix)+1+eq+1],
+				outer:      true,
+				outerQuote: q,
+				value:      inner[eq+1:],
+				tail:       rest[end:],
+			}, true, nil
+		}
+		if strings.ContainsRune(rest, '\r') {
+			return a, false, fmt.Errorf("%w: unexpected carriage return in Environment= line", ErrUnparsable)
 		}
 		// An unquoted Environment= line splits on whitespace into several
 		// assignments; keymaker only rewrites lines with exactly one.
@@ -178,18 +216,23 @@ func parseLine(text string) (a assign, ok bool, err error) {
 			return a, false, nil
 		}
 		k.format = Systemd
-		k.head = "Environment=" + k.head
+		k.head = text[:len(envPrefix)+len(k.head)]
 		return k, true, nil
-	case strings.HasPrefix(text, "export "):
-		k, kok, kerr := splitKV(text[len("export "):])
+	case strings.HasPrefix(text, "export ") || strings.HasPrefix(text, "export\t"):
+		rest := strings.TrimLeft(text[len("export"):], " \t")
+		prefixLen := len(text) - len(rest)
+		k, kok, kerr := splitKV(rest)
 		if kerr != nil {
 			return a, false, kerr
 		}
 		if !kok {
 			return a, false, nil
 		}
+		if strings.ContainsRune(text, '\r') {
+			return a, false, fmt.Errorf("%w: unexpected carriage return in assignment", ErrUnparsable)
+		}
 		k.format = Export
-		k.head = "export " + k.head
+		k.head = text[:prefixLen+len(k.head)]
 		return k, true, nil
 	default:
 		k, kok, kerr := splitKV(text)
@@ -198,6 +241,9 @@ func parseLine(text string) (a assign, ok bool, err error) {
 		}
 		if !kok {
 			return a, false, nil
+		}
+		if strings.ContainsRune(text, '\r') {
+			return a, false, fmt.Errorf("%w: unexpected carriage return in assignment", ErrUnparsable)
 		}
 		k.format = Dotenv
 		return k, true, nil
@@ -282,26 +328,43 @@ func (d *Document) Set(key string, v secret.Value, add bool) (bool, error) {
 	if err := ValidateKey(key); err != nil {
 		return false, err
 	}
-	var at []int
+	matchIdx := -1
+	var dups []int
 	var match assign
+	inferred := Dotenv
 	for i, l := range d.lines {
 		a, ok, err := parseLine(l.text)
 		if err != nil {
 			return false, fmt.Errorf("line %d: %w", i+1, err)
 		}
-		if ok && a.key == key {
-			at = append(at, i)
-			match = a
+		if !ok {
+			continue
+		}
+		if a.format == Systemd {
+			inferred = Systemd
+		} else if a.format == Export && inferred == Dotenv {
+			inferred = Export
+		}
+		if a.key == key {
+			if matchIdx < 0 {
+				matchIdx = i
+				match = a
+			} else {
+				if len(dups) == 0 {
+					dups = append(dups, matchIdx)
+				}
+				dups = append(dups, i)
+			}
 		}
 	}
 	switch {
-	case len(at) > 1:
-		return false, fmt.Errorf("%w: %s appears on lines %s", ErrDuplicateKey, key, lineNumbers(at))
-	case len(at) == 0:
+	case len(dups) > 0:
+		return false, fmt.Errorf("%w: %s appears on lines %s", ErrDuplicateKey, key, lineNumbers(dups))
+	case matchIdx < 0:
 		if !add {
 			return false, fmt.Errorf("%w: %s", ErrMissingKey, key)
 		}
-		text, err := renderNew(key, v, d.format())
+		text, err := renderNew(key, v, inferred)
 		if err != nil {
 			return false, err
 		}
@@ -317,15 +380,14 @@ func (d *Document) Set(key string, v secret.Value, add bool) (bool, error) {
 		d.lines = append(d.lines, line{text: text, crlf: crlf})
 		return true, nil
 	}
-	rendered, err := match.encode(v)
+	newText, err := match.renderLine(v)
 	if err != nil {
 		return false, err
 	}
-	newText := match.head + rendered + match.tail
-	if newText == d.lines[at[0]].text {
+	if newText == d.lines[matchIdx].text {
 		return false, nil
 	}
-	d.lines[at[0]].text = newText
+	d.lines[matchIdx].text = newText
 	return true, nil
 }
 
@@ -350,23 +412,28 @@ type Key struct {
 // Find locates key. A missing key returns a zero Line and no error; a key
 // that appears twice returns ErrDuplicateKey.
 func (d *Document) Find(key string) (Key, error) {
-	keys, err := d.Keys()
-	if err != nil {
-		return Key{Name: key}, err
-	}
-	var found Key
-	var at []int
-	for _, k := range keys {
-		if k.Name == key {
-			at = append(at, k.Line-1)
-			found = k
+	found := Key{Name: key}
+	var dups []int
+	for i, l := range d.lines {
+		a, ok, err := parseLine(l.text)
+		if err != nil {
+			return Key{Name: key}, fmt.Errorf("line %d: %w", i+1, err)
+		}
+		if !ok || a.key != key {
+			continue
+		}
+		if found.Line == 0 {
+			found = Key{Name: a.key, Line: i + 1, Empty: a.value == ""}
+		} else {
+			if len(dups) == 0 {
+				dups = append(dups, found.Line-1)
+			}
+			dups = append(dups, i)
+			found = Key{Name: a.key, Line: i + 1, Empty: a.value == ""}
 		}
 	}
-	if len(at) > 1 {
-		return found, fmt.Errorf("%w: %s appears on lines %s", ErrDuplicateKey, key, lineNumbers(at))
-	}
-	if len(at) == 0 {
-		return Key{Name: key}, nil
+	if len(dups) > 0 {
+		return found, fmt.Errorf("%w: %s appears on lines %s", ErrDuplicateKey, key, lineNumbers(dups))
 	}
 	return found, nil
 }
@@ -390,67 +457,102 @@ func (d *Document) Keys() ([]Key, error) {
 // Lines reports how many lines the document has.
 func (d *Document) Lines() int { return len(d.lines) }
 
-// format guesses the line shape for a newly added key: systemd if the file
-// has any Environment= lines, then export, then plain dotenv.
-func (d *Document) format() Format {
-	format := Dotenv
-	for _, l := range d.lines {
-		a, ok, err := parseLine(l.text)
-		if err != nil || !ok {
-			continue
-		}
-		if a.format == Systemd {
-			return Systemd
-		}
-		if a.format == Export {
-			format = Export
-		}
-	}
-	return format
-}
-
 func renderNew(key string, v secret.Value, format Format) (string, error) {
+	if format == Systemd {
+		s, err := prepareSystemdValue(v)
+		if err != nil {
+			return "", err
+		}
+		if needsQuote(s) {
+			return `Environment="` + key + "=" + escapeDouble(s) + `"`, nil
+		}
+		return "Environment=" + key + "=" + s, nil
+	}
 	encoded, err := encodeValue(v, format, false, 0)
 	if err != nil {
 		return "", err
 	}
-	switch format {
-	case Systemd:
-		return "Environment=" + key + "=" + encoded, nil
-	case Export:
+	if format == Export {
 		return "export " + key + "=" + encoded, nil
-	default:
-		return key + "=" + encoded, nil
 	}
+	return key + "=" + encoded, nil
 }
 
-// encode renders the value region that sits between a.head and a.tail,
-// keeping the original quote style when the value is representable in it.
-func (a assign) encode(v secret.Value) (string, error) {
-	return encodeValue(v, a.format, a.outer, a.quote)
+// renderLine renders the entire rewritten line for an existing assignment,
+// preserving format, outer wrapper, and quoting style whenever safe.
+func (a assign) renderLine(v secret.Value) (string, error) {
+	if a.format == Systemd {
+		s, err := prepareSystemdValue(v)
+		if err != nil {
+			return "", err
+		}
+		if a.outer {
+			if a.outerQuote == '\'' {
+				if !strings.ContainsRune(s, '\'') {
+					return a.head + s + a.tail, nil
+				}
+				return `Environment="` + a.key + "=" + escapeDouble(s) + `"` + a.tail[1:], nil
+			}
+			return a.head + escapeDouble(s) + a.tail, nil
+		}
+		if !needsQuote(s) && a.quote == 0 {
+			return a.head + s + a.tail, nil
+		}
+		// Unquoted Environment=KEY=... cannot hold whitespace or quotes safely
+		// without wrapping the full assignment in double quotes.
+		return `Environment="` + a.key + "=" + escapeDouble(s) + `"` + a.tail, nil
+	}
+	rendered, err := encodeValue(v, a.format, false, a.quote)
+	if err != nil {
+		return "", err
+	}
+	return a.head + rendered + a.tail, nil
 }
 
-func encodeValue(v secret.Value, format Format, outer bool, origQuote byte) (string, error) {
-	s := string(v.Bytes())
-	if strings.ContainsAny(s, "\n\r") {
-		return "", fmt.Errorf("%w: it contains a newline", ErrUnencodable)
+func prepareSystemdValue(v secret.Value) (string, error) {
+	raw := v.Bytes()
+	if err := checkRawValue(raw); err != nil {
+		return "", err
 	}
-	if format == Systemd {
+	s := string(raw)
+	if strings.ContainsRune(s, '%') {
 		// systemd expands % specifiers (%h, %n, ...) in unit file values;
 		// %% is the literal escape.
 		s = strings.ReplaceAll(s, "%", "%%")
 	}
+	return s, nil
+}
+
+func checkRawValue(raw []byte) error {
+	for _, b := range raw {
+		switch b {
+		case '\n', '\r':
+			return fmt.Errorf("%w: it contains a newline", ErrUnencodable)
+		case 0:
+			return fmt.Errorf("%w: it contains a NUL byte", ErrUnencodable)
+		}
+	}
+	return nil
+}
+
+func encodeValue(v secret.Value, format Format, outer bool, origQuote byte) (string, error) {
+	raw := v.Bytes()
+	if err := checkRawValue(raw); err != nil {
+		return "", err
+	}
+	s := string(raw)
+	if format == Systemd && strings.ContainsRune(s, '%') {
+		s = strings.ReplaceAll(s, "%", "%%")
+	}
 	if outer {
-		// Inside Environment="KEY=value" the value already sits in double
-		// quotes; escape for that context and add no quotes of its own.
 		return escapeDouble(s), nil
 	}
 	if origQuote == '\'' && !strings.ContainsRune(s, '\'') {
 		return "'" + s + "'", nil
 	}
-	// dotenv-style double quotes expand $VAR in several parsers, so they are
-	// only used when the value has no dollar sign to expand.
-	if origQuote == '"' && !strings.ContainsRune(s, '$') {
+	// dotenv-style double quotes expand $VAR and `cmd` in shell parsers, so
+	// they are only used when the value has neither.
+	if origQuote == '"' && !strings.ContainsAny(s, "$`") {
 		return `"` + escapeDouble(s) + `"`, nil
 	}
 	switch {
@@ -458,27 +560,31 @@ func encodeValue(v secret.Value, format Format, outer bool, origQuote byte) (str
 		return s, nil
 	case !strings.ContainsRune(s, '\''):
 		return "'" + s + "'", nil
-	case !strings.ContainsRune(s, '$'):
+	case !strings.ContainsAny(s, "$`"):
 		return `"` + escapeDouble(s) + `"`, nil
-	default:
+	case strings.ContainsRune(s, '$'):
 		return "", fmt.Errorf("%w: it contains both a single quote and a dollar sign, which no quoting style carries safely", ErrUnencodable)
+	default:
+		return "", fmt.Errorf("%w: it contains both a single quote and a backtick, which no quoting style carries safely", ErrUnencodable)
 	}
 }
 
-// needsQuote reports whether s must be quoted to survive dotenv and systemd
-// parsing unchanged.
+// needsQuote reports whether s must be quoted to survive dotenv, shell, and
+// systemd parsing unchanged.
 func needsQuote(s string) bool {
 	if s == "" {
 		return true
 	}
-	return strings.ContainsAny(s, " \t'\"\\$#=")
+	return strings.ContainsAny(s, " \t'\"\\$#=`;|&<>()*?[]{}~!")
 }
 
 // escapeDouble escapes a value for a double-quoted context: backslash and the
 // closing quote.
 func escapeDouble(s string) string {
-	r := strings.NewReplacer(`\`, `\\`, `"`, `\"`)
-	return r.Replace(s)
+	if !strings.ContainsAny(s, `\"`) {
+		return s
+	}
+	return doubleEscaper.Replace(s)
 }
 
 func lineNumbers(at []int) string {

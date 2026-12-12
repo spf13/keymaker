@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 )
 
@@ -23,21 +24,27 @@ func (e SignalError) ExitCode() int {
 // SignalContext returns a context canceled, with a SignalError cause, by the
 // first SIGINT or SIGTERM. Commands see the cancellation through
 // cmd.Context() and unwind normally, so the terminal is always restored.
+// The returned stop function is idempotent.
 func SignalContext(parent context.Context) (context.Context, func()) {
 	ctx, cancel := context.WithCancelCause(parent)
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
 	done := make(chan struct{})
 	go func() {
+		defer signal.Stop(sigs)
 		select {
 		case s := <-sigs:
 			cancel(SignalError{Signal: s})
 		case <-done:
+		case <-ctx.Done():
 		}
 	}()
+	var once sync.Once
 	return ctx, func() {
-		signal.Stop(sigs)
-		close(done)
-		cancel(context.Canceled)
+		once.Do(func() {
+			signal.Stop(sigs)
+			close(done)
+			cancel(context.Canceled)
+		})
 	}
 }

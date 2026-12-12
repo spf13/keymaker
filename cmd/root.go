@@ -70,6 +70,9 @@ file over pipes only. Every change backs the file up first.`,
 			if g.verbose {
 				g.quiet = false // -v wins over -q
 			}
+			if g.timeout < 0 {
+				return usageError(c, fmt.Errorf("--timeout must be non-negative, got %s", g.timeout))
+			}
 			if g.timeout > 0 {
 				ctx, cancel := context.WithTimeoutCause(c.Context(), g.timeout, context.DeadlineExceeded)
 				c.SetContext(ctx)
@@ -188,9 +191,16 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		}
 	}()
 
+	defer func() {
+		if g.cancel != nil {
+			g.cancel()
+		}
+	}()
+
 	c, err := root.ExecuteContextC(ctx)
 	if g.cancel != nil {
 		g.cancel()
+		g.cancel = nil
 	}
 	if c != nil {
 		ran = c

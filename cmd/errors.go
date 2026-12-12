@@ -192,7 +192,7 @@ func hostOf(file string) string {
 // shellWord quotes s for a POSIX shell when it needs it, so a Run hint is
 // copy-pasteable.
 func shellWord(s string) string {
-	if s != "" && !strings.ContainsAny(s, " \t'\"$`\\|&;<>()*?[]#~!{}") {
+	if s != "" && !strings.ContainsAny(s, " \t\r\n'\"$`\\|&;<>()*?[]#~!{}") {
 		return s
 	}
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"

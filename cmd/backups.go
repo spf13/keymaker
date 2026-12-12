@@ -50,6 +50,9 @@ never printed: they hold the old secret.`,
 		),
 		Args: leafArgs,
 		RunE: markRan(func(c *cobra.Command, _ []string) error {
+			if limit < 0 {
+				return usageError(c, fmt.Errorf("--limit must be non-negative, got %d", limit))
+			}
 			tgt, err := target.Parse(file)
 			if err != nil {
 				return err

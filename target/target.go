@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -18,8 +19,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/spf13/keymaker/secret"
 )
 
 // backupPrefix and backupStamp format backup names as
@@ -27,7 +26,40 @@ import (
 const (
 	backupPrefix = ".bak-keymaker-"
 	backupStamp  = "20060102T150405.000000000Z"
+
+	// maxFileBytes bounds target and backup reads to prevent OOM on devices or
+	// unexpectedly huge files.
+	maxFileBytes = 10 << 20 // 10 MiB
+	// maxDiagBytes bounds subprocess stderr capture.
+	maxDiagBytes = 64 << 10 // 64 KiB
 )
+
+var redactedBytes = []byte("[redacted]")
+
+// limitedBuffer captures up to max bytes and discards excess output so a
+// runaway remote cannot exhaust memory.
+type limitedBuffer struct {
+	buf       bytes.Buffer
+	max       int
+	truncated bool
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	origLen := len(p)
+	if rem := l.max - l.buf.Len(); rem > 0 {
+		if len(p) > rem {
+			p = p[:rem]
+			l.truncated = true
+		}
+		_, _ = l.buf.Write(p)
+	} else if len(p) > 0 {
+		l.truncated = true
+	}
+	return origLen, nil
+}
+
+func (l *limitedBuffer) Bytes() []byte { return l.buf.Bytes() }
+func (l *limitedBuffer) Clear()        { clear(l.buf.Bytes()); l.buf.Reset() }
 
 var (
 	// ErrAuth means ssh could not authenticate to the host.
@@ -55,6 +87,9 @@ type Target struct {
 func Parse(spec string) (Target, error) {
 	if spec == "" {
 		return Target{}, fmt.Errorf("%w: empty", ErrBadTarget)
+	}
+	if strings.ContainsAny(spec, "\x00\r\n") {
+		return Target{}, fmt.Errorf("%w: path contains control characters", ErrBadTarget)
 	}
 	host, path, remote := splitRemote(spec)
 	if !remote {
@@ -110,7 +145,7 @@ func splitRemote(spec string) (host, path string, remote bool) {
 // hostRE accepts resolvable hostnames, user@host pairs and bracketed IPv6
 // literals, and rejects anything that could change how ssh itself parses its
 // command line.
-var hostRE = regexp.MustCompile(`^(?:[A-Za-z0-9_][A-Za-z0-9_.@-]*@\[[0-9A-Fa-f:.]+\]|\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9_][A-Za-z0-9_.@-]*)$`)
+var hostRE = regexp.MustCompile(`^(?:[A-Za-z0-9_][A-Za-z0-9_.-]*@)?(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9_][A-Za-z0-9_.-]*)$`)
 
 func validHost(host string) error {
 	if !hostRE.MatchString(host) {
@@ -119,8 +154,9 @@ func validHost(host string) error {
 	return nil
 }
 
-// unitRE accepts systemd unit names.
-var unitRE = regexp.MustCompile(`^[A-Za-z0-9@._:-]+$`)
+// unitRE accepts systemd unit names, rejecting leading '-' so unit names can
+// never be parsed as systemctl flags.
+var unitRE = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9@._:-]*$`)
 
 // File is the content and mode of a target file.
 type File struct {
@@ -129,19 +165,45 @@ type File struct {
 }
 
 func readLocal(path string) (File, error) {
-	data, err := os.ReadFile(path)
+	fi0, err := os.Stat(path)
 	if err != nil {
 		return File{}, fmt.Errorf("reading %s: %w", path, err)
 	}
-	fi, err := os.Stat(path)
+	if !fi0.Mode().IsRegular() {
+		return File{}, fmt.Errorf("reading %s: not a regular file", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return File{}, fmt.Errorf("reading %s: %w", path, err)
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
 	if err != nil {
 		return File{}, fmt.Errorf("stat %s: %w", path, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return File{}, fmt.Errorf("reading %s: not a regular file", path)
+	}
+	if fi.Size() > maxFileBytes {
+		return File{}, fmt.Errorf("reading %s: file exceeds maximum size (%d bytes)", path, maxFileBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxFileBytes+1))
+	if err != nil {
+		clear(data)
+		return File{}, fmt.Errorf("reading %s: %w", path, err)
+	}
+	if len(data) > maxFileBytes {
+		clear(data)
+		return File{}, fmt.Errorf("reading %s: file exceeds maximum size (%d bytes)", path, maxFileBytes)
 	}
 	return File{Data: data, Mode: fi.Mode().Perm()}, nil
 }
 
 // Read returns the target file's current bytes and permission bits.
 func (t Target) Read(ctx context.Context) (File, error) {
+	if err := ctx.Err(); err != nil {
+		return File{}, err
+	}
 	if !t.Remote() {
 		return readLocal(t.path)
 	}
@@ -151,6 +213,7 @@ func (t Target) Read(ctx context.Context) (File, error) {
 	}
 	mode, err := t.Mode(ctx)
 	if err != nil {
+		clear(data)
 		return File{}, err
 	}
 	return File{Data: data, Mode: mode}, nil
@@ -158,18 +221,31 @@ func (t Target) Read(ctx context.Context) (File, error) {
 
 // ReadFile reads an arbitrary path on the target's host (used for backups).
 func (t Target) ReadFile(ctx context.Context, path string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if !t.Remote() {
-		return os.ReadFile(path)
+		f, err := readLocal(path)
+		if err != nil {
+			return nil, err
+		}
+		return f.Data, nil
 	}
 	return t.ssh(ctx, "cat -- "+shQuote(path))
 }
 
 // Mode returns the file's permission bits.
 func (t Target) Mode(ctx context.Context) (os.FileMode, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	if !t.Remote() {
 		fi, err := os.Stat(t.path)
 		if err != nil {
 			return 0, fmt.Errorf("stat %s: %w", t.path, err)
+		}
+		if !fi.Mode().IsRegular() {
+			return 0, fmt.Errorf("stat %s: not a regular file", t.path)
 		}
 		return fi.Mode().Perm(), nil
 	}
@@ -187,6 +263,14 @@ func (t Target) Mode(ctx context.Context) (os.FileMode, error) {
 
 func parseMode(out []byte) (os.FileMode, error) {
 	s := strings.TrimSpace(string(out))
+	if s == "" || len(s) > 6 {
+		return 0, fmt.Errorf("bad mode output %q", s)
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '7' {
+			return 0, fmt.Errorf("bad mode output %q", s)
+		}
+	}
 	if len(s) > 4 {
 		s = s[len(s)-4:]
 	}
@@ -194,7 +278,7 @@ func parseMode(out []byte) (os.FileMode, error) {
 	if err != nil {
 		return 0, fmt.Errorf("bad mode output %q", strings.TrimSpace(string(out)))
 	}
-	return os.FileMode(m), nil
+	return os.FileMode(m).Perm(), nil
 }
 
 // Write replaces the file's content. A zero mode keeps the current mode; a
@@ -203,6 +287,9 @@ func parseMode(out []byte) (os.FileMode, error) {
 // crash never truncates the secret file. Symlinks are resolved first so the
 // file a link points at is the one rewritten.
 func (t Target) Write(ctx context.Context, data []byte, mode os.FileMode) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if !t.Remote() {
 		return writeLocal(t.path, data, mode)
 	}
@@ -227,9 +314,39 @@ func remoteWriteCmd(path string, size int, mode os.FileMode) string {
 
 func writeLocal(path string, data []byte, mode os.FileMode) error {
 	real := path
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+	lfi, lerr := os.Lstat(path)
+	switch {
+	case lerr == nil && lfi.Mode()&os.ModeSymlink != 0:
+		resolved, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			return fmt.Errorf("resolving symlink %s: %w", path, err)
+		}
 		real = resolved
+		fi, err := os.Stat(real)
+		if err != nil {
+			return fmt.Errorf("stat %s: %w", real, err)
+		}
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("replacing %s: symlink target is not a regular file", path)
+		}
+		if mode == 0 {
+			mode = fi.Mode().Perm()
+		}
+	case lerr == nil:
+		if !lfi.Mode().IsRegular() {
+			return fmt.Errorf("replacing %s: not a regular file", path)
+		}
+		if mode == 0 {
+			mode = lfi.Mode().Perm()
+		}
+	case errors.Is(lerr, fs.ErrNotExist):
+		if mode == 0 {
+			mode = 0o600
+		}
+	default:
+		return fmt.Errorf("stat %s: %w", path, lerr)
 	}
+
 	dir := filepath.Dir(real)
 	tmp, err := os.CreateTemp(dir, ".keymaker-*")
 	if err != nil {
@@ -245,20 +362,14 @@ func writeLocal(path string, data []byte, mode os.FileMode) error {
 		_ = tmp.Close()
 		return err
 	}
+	if err := tmp.Chmod(mode.Perm()); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	preserveOwnerFile(tmp, real)
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if mode == 0 {
-		if fi, err := os.Stat(real); err == nil {
-			mode = fi.Mode().Perm()
-		} else {
-			mode = 0o600
-		}
-	}
-	if err := os.Chmod(name, mode); err != nil {
-		return err
-	}
-	preserveOwner(name, real)
 	if err := os.Rename(name, real); err != nil {
 		return fmt.Errorf("replacing %s: %w", real, err)
 	}
@@ -274,8 +385,14 @@ func (t Target) backupName(now time.Time) string {
 // It never overwrites an existing backup: a collision with an existing name
 // gets a -N suffix.
 func (t Target) Backup(ctx context.Context, data []byte) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	base := t.backupName(time.Now())
 	for i := range 100 {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		name := base
 		if i > 0 {
 			name = fmt.Sprintf("%s-%d", base, i)
@@ -297,8 +414,8 @@ func (t Target) Backup(ctx context.Context, data []byte) (string, error) {
 			}
 			return name, nil
 		}
-		if err := writeFileExcl(name, data); err != nil {
-			if os.IsExist(err) {
+		if err := writeBackupLocal(name, data); err != nil {
+			if errors.Is(err, fs.ErrExist) {
 				continue
 			}
 			return "", fmt.Errorf("writing backup %s: %w", name, err)
@@ -308,6 +425,46 @@ func (t Target) Backup(ctx context.Context, data []byte) (string, error) {
 	return "", errors.New("could not find a free backup name")
 }
 
+// writeBackupLocal writes a mode-600 backup atomically without overwriting an
+// existing file or following a symlink at path. Staging through a temp file
+// and hardlinking ensures concurrent readers never observe a half-written
+// backup; filesystems without hardlinks fall back to O_CREAT|O_EXCL.
+func writeBackupLocal(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".keymaker-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer func() { _ = os.Remove(tmpName) }()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	err = os.Link(tmpName, path)
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	// Some filesystems (e.g. FAT, certain FUSE mounts) do not support hard
+	// links; fall back to O_CREATE|O_EXCL which still never overwrites or
+	// follows a final-component symlink.
+	return writeFileExcl(path, data)
+}
+
 func writeFileExcl(path string, data []byte) error {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
@@ -315,16 +472,45 @@ func writeFileExcl(path string, data []byte) error {
 	}
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
+		_ = os.Remove(path)
 		return err
 	}
-	return f.Close()
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		return err
+	}
+	return nil
 }
 
 // Backups lists the target's backups, oldest first.
 func (t Target) Backups(ctx context.Context) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	pattern := t.path + backupPrefix
 	if !t.Remote() {
-		return filepath.Glob(pattern + "*")
+		dir := filepath.Dir(t.path)
+		prefix := filepath.Base(t.path) + backupPrefix
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil, nil
+			}
+			return nil, err
+		}
+		var names []string
+		for _, e := range entries {
+			name := e.Name()
+			if strings.HasPrefix(name, prefix) && len(name) > len(prefix) {
+				names = append(names, filepath.Join(dir, name))
+			}
+		}
+		return names, nil
 	}
 	out, err := t.ssh(ctx, "ls -1d -- "+shQuote(pattern)+"* 2>/dev/null || true")
 	if err != nil {
@@ -346,13 +532,16 @@ func (t Target) Restart(ctx context.Context, unit string) (string, error) {
 	if !unitRE.MatchString(unit) {
 		return "", fmt.Errorf("%w: %q", ErrBadUnit, unit)
 	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if !t.Remote() {
-		restart := exec.CommandContext(ctx, "systemctl", "restart", unit)
+		restart := exec.CommandContext(ctx, "systemctl", "restart", "--", unit)
 		restart.WaitDelay = waitDelay
 		if out, err := restart.CombinedOutput(); err != nil {
 			return "", fmt.Errorf("systemctl restart %s: %w: %s", unit, err, strings.TrimSpace(string(out)))
 		}
-		active := exec.CommandContext(ctx, "systemctl", "is-active", unit)
+		active := exec.CommandContext(ctx, "systemctl", "is-active", "--", unit)
 		active.WaitDelay = waitDelay
 		out, err := active.Output()
 		if err != nil && len(out) == 0 {
@@ -374,22 +563,33 @@ func (t Target) ssh(ctx context.Context, remote string) ([]byte, error) {
 }
 
 func (t Target) sshStdin(ctx context.Context, remote string, data []byte) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", t.host, remote)
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("ssh %s: %w", t.host, err)
+	}
+	cmd := exec.CommandContext(ctx, "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "--", t.host, remote)
 	cmd.WaitDelay = waitDelay
-	var stdout, stderr bytes.Buffer
+	stdout := limitedBuffer{max: maxFileBytes + 1}
+	stderr := limitedBuffer{max: maxDiagBytes}
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if data != nil {
 		cmd.Stdin = bytes.NewReader(data)
 	}
 	if err := cmd.Run(); err != nil {
+		stdout.Clear()
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, fmt.Errorf("ssh %s: %w", t.host, ctxErr)
 		}
 		diag := scrubRemoteDiag(stderr.Bytes(), data)
 		return nil, fmt.Errorf("ssh %s: %w: %s", t.host, classifySSH(err, diag), diag)
 	}
-	return stdout.Bytes(), nil
+	if stdout.truncated || len(stdout.Bytes()) > maxFileBytes {
+		stdout.Clear()
+		return nil, fmt.Errorf("ssh %s: remote output exceeds maximum size (%d bytes)", t.host, maxFileBytes)
+	}
+	out := bytes.Clone(stdout.Bytes())
+	stdout.Clear()
+	return out, nil
 }
 
 // classifySSH maps an ssh failure to a sentinel the CLI turns into an exit
@@ -420,15 +620,94 @@ func classifySSH(err error, diag string) error {
 // they reach an error message: a chatty remote must not be able to echo the
 // secret back through keymaker's own output.
 func scrubRemoteDiag(stderr, data []byte) string {
-	// The whole piped file, then each line of it, so a remote that echoes
-	// back only a fragment (say the KEY=value line) is covered too.
-	s := secret.Scrub(stderr, secret.New(string(data)))
-	for _, line := range strings.Split(string(data), "\n") {
-		if line != "" {
-			s = strings.ReplaceAll(s, line, "[redacted]")
+	if len(stderr) == 0 {
+		return ""
+	}
+	if len(data) == 0 {
+		return strings.TrimSpace(string(stderr))
+	}
+	buf := bytes.Clone(stderr)
+	// Scrub the whole piped file first.
+	if bytes.Contains(buf, data) {
+		buf = bytes.ReplaceAll(buf, data, redactedBytes)
+	}
+	// Scrub each line (with and without CRLF) and any non-trivial assignment
+	// value so a remote that echoes a single line or bare value is covered.
+	rest := data
+	for len(rest) > 0 {
+		nl := bytes.IndexByte(rest, '\n')
+		var line []byte
+		if nl < 0 {
+			line = rest
+			rest = nil
+		} else {
+			line = rest[:nl]
+			rest = rest[nl+1:]
+		}
+		trimmed := bytes.TrimSuffix(line, []byte("\r"))
+		if len(trimmed) > 0 && bytes.Contains(buf, trimmed) {
+			buf = bytes.ReplaceAll(buf, trimmed, redactedBytes)
+		}
+		if val := extractSecretFragment(trimmed); len(val) >= 4 {
+			if bytes.Contains(buf, val) {
+				buf = bytes.ReplaceAll(buf, val, redactedBytes)
+			}
+			if bytes.Contains(val, []byte(`\"`)) || bytes.Contains(val, []byte(`\\`)) {
+				unescaped := bytes.ReplaceAll(bytes.ReplaceAll(val, []byte(`\"`), []byte(`"`)), []byte(`\\`), []byte(`\`))
+				if len(unescaped) >= 4 && bytes.Contains(buf, unescaped) {
+					buf = bytes.ReplaceAll(buf, unescaped, redactedBytes)
+				}
+				clear(unescaped)
+			}
 		}
 	}
-	return strings.TrimSpace(s)
+	return strings.TrimSpace(string(buf))
+}
+
+// extractSecretFragment extracts the value portion from a config assignment
+// line (dotenv, export, or systemd Environment=) so bare echoed secrets are
+// also scrubbed from remote stderr.
+func extractSecretFragment(line []byte) []byte {
+	s := line
+	if bytes.HasPrefix(s, []byte("Environment=")) {
+		s = s[len("Environment="):]
+		if len(s) >= 2 && (s[0] == '"' || s[0] == '\'') {
+			q := s[0]
+			if end := findClosingQuote(s, q); end > 0 {
+				s = s[1:end]
+			}
+		}
+	}
+	eq := bytes.IndexByte(s, '=')
+	if eq <= 0 || eq+1 >= len(s) {
+		return nil
+	}
+	rhs := s[eq+1:]
+	if len(rhs) >= 2 && (rhs[0] == '"' || rhs[0] == '\'') {
+		if end := findClosingQuote(rhs, rhs[0]); end > 0 {
+			return rhs[1:end]
+		}
+	}
+	for i := 1; i < len(rhs); i++ {
+		if rhs[i] == '#' && (rhs[i-1] == ' ' || rhs[i-1] == '\t') {
+			rhs = rhs[:i]
+			break
+		}
+	}
+	return bytes.TrimRight(rhs, " \t")
+}
+
+func findClosingQuote(s []byte, q byte) int {
+	for i := 1; i < len(s); i++ {
+		if s[i] == '\\' && q == '"' {
+			i++
+			continue
+		}
+		if s[i] == q {
+			return i
+		}
+	}
+	return -1
 }
 
 // shQuote single-quotes s for a POSIX shell.
