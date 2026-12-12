@@ -6,9 +6,13 @@ import (
 	"sync"
 )
 
-// localLocks serializes in-process read-modify-write rotations targeting the
-// same local canonical path so concurrent callers never clobber each other's
-// updates. Entries are reference-counted and deleted when idle.
+// localLocks serializes read-modify-write rotations targeting the same local
+// canonical path so concurrent callers cannot clobber each other's updates.
+// On Unix, lock also acquires an advisory flock on the live inode (with
+// post-lock SameFile verification) so separate keymaker CLI processes on the
+// same host serialize without creating sidecar lock files. Remote SSH targets
+// and cross-process Windows invocations remain caller-serialized.
+// Entries are reference-counted and deleted when idle.
 var localLocks fileLocker
 
 type lockEntry struct {
@@ -45,9 +49,15 @@ func (l *fileLocker) lock(ctx context.Context, path string) (func(), error) {
 			l.release(key, e, true)
 			return nil, err
 		}
+		unlockProc, err := lockFileProcess(ctx, key)
+		if err != nil {
+			l.release(key, e, true)
+			return nil, err
+		}
 		var once sync.Once
 		return func() {
 			once.Do(func() {
+				unlockProc()
 				l.release(key, e, true)
 			})
 		}, nil

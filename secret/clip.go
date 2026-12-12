@@ -9,6 +9,8 @@ import (
 	"os/exec"
 	"runtime"
 	"time"
+
+	"github.com/spf13/keymaker/internal/limitedbuf"
 )
 
 // waitDelay bounds how long a canceled subprocess may hold its pipes open.
@@ -31,8 +33,8 @@ func Clip(ctx context.Context, v Value) error {
 	cmd.WaitDelay = waitDelay
 	cmd.Stdin = bytes.NewReader(v.Bytes())
 	cmd.Stdout = io.Discard
-	stderr := limitedBuffer{max: maxDiagBytes}
-	cmd.Stderr = &stderr
+	stderr := limitedbuf.New(maxDiagBytes)
+	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("%s: %w%s", name, err, diag(stderr.Bytes(), v))
 	}

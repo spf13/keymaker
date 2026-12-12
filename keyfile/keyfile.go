@@ -100,7 +100,10 @@ func Set(ctx context.Context, req Request) (Result, error) {
 		var err error
 		unlock, err = localLocks.lock(ctx, req.Target.Path())
 		if err != nil {
-			return res, stopCause(ctx)
+			if ctx.Err() != nil {
+				return res, stopCause(ctx)
+			}
+			return res, err
 		}
 		defer func() {
 			if unlock != nil {

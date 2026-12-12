@@ -9,6 +9,8 @@ import (
 	"io"
 	"os/exec"
 	"strings"
+
+	"github.com/spf13/keymaker/internal/limitedbuf"
 )
 
 // opScheme is the 1Password CLI reference scheme.
@@ -17,31 +19,6 @@ const (
 	maxDiagBytes = 64 << 10 // 64 KiB
 	maxOpJSON    = 10 << 20 // 10 MiB
 )
-
-// limitedBuffer captures up to max bytes and silently discards excess output so
-// a chatty or hostile subprocess cannot exhaust memory.
-type limitedBuffer struct {
-	buf       bytes.Buffer
-	max       int
-	truncated bool
-}
-
-func (l *limitedBuffer) Write(p []byte) (int, error) {
-	origLen := len(p)
-	if rem := l.max - l.buf.Len(); rem > 0 {
-		if len(p) > rem {
-			p = p[:rem]
-			l.truncated = true
-		}
-		_, _ = l.buf.Write(p)
-	} else if len(p) > 0 {
-		l.truncated = true
-	}
-	return origLen, nil
-}
-
-func (l *limitedBuffer) Bytes() []byte { return l.buf.Bytes() }
-func (l *limitedBuffer) Clear()        { clear(l.buf.Bytes()); l.buf.Reset() }
 
 var (
 	// ErrOpAuth means the 1Password CLI is not signed in.
@@ -76,15 +53,15 @@ func FromOp(ctx context.Context, ref string) (Value, error) {
 	}
 	cmd := exec.CommandContext(ctx, "op", "read", ref)
 	cmd.WaitDelay = waitDelay
-	stdout := limitedBuffer{max: maxSecretBytes + 1}
-	stderr := limitedBuffer{max: maxDiagBytes}
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	stdout := limitedbuf.New(maxSecretBytes + 1)
+	stderr := limitedbuf.New(maxDiagBytes)
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
 		stdout.Clear()
 		return Value{}, fmt.Errorf("op read %s: %w%s", ref, classifyOp(err, string(stderr.Bytes())), diag(stderr.Bytes(), Value{}))
 	}
-	if stdout.truncated || len(stdout.Bytes()) > maxSecretBytes {
+	if stdout.Truncated() || len(stdout.Bytes()) > maxSecretBytes {
 		stdout.Clear()
 		return Value{}, fmt.Errorf("op read %s: value exceeds maximum size (%d bytes)", ref, maxSecretBytes)
 	}
@@ -125,8 +102,8 @@ func SaveOp(ctx context.Context, ref string, v Value) error {
 	edit.WaitDelay = waitDelay
 	edit.Stdin = bytes.NewReader(payload)
 	edit.Stdout = io.Discard
-	stderr := limitedBuffer{max: maxDiagBytes}
-	edit.Stderr = &stderr
+	stderr := limitedbuf.New(maxDiagBytes)
+	edit.Stderr = stderr
 	if err := edit.Run(); err != nil {
 		return fmt.Errorf("op item edit %s/%s: %w%s", vault, item, classifyOp(err, string(stderr.Bytes())), diagJSON(stderr.Bytes(), v))
 	}
@@ -136,16 +113,16 @@ func SaveOp(ctx context.Context, ref string, v Value) error {
 func opItemGet(ctx context.Context, vault, item string, v Value) (map[string]any, error) {
 	get := exec.CommandContext(ctx, "op", "item", "get", "--vault="+vault, "--format=json", "--", item)
 	get.WaitDelay = waitDelay
-	stdout := limitedBuffer{max: maxOpJSON + 1}
-	stderr := limitedBuffer{max: maxDiagBytes}
-	get.Stdout = &stdout
-	get.Stderr = &stderr
+	stdout := limitedbuf.New(maxOpJSON + 1)
+	stderr := limitedbuf.New(maxDiagBytes)
+	get.Stdout = stdout
+	get.Stderr = stderr
 	if err := get.Run(); err != nil {
 		stdout.Clear()
 		return nil, fmt.Errorf("op item get %s/%s: %w%s", vault, item, classifyOp(err, string(stderr.Bytes())), diag(stderr.Bytes(), v))
 	}
 	defer stdout.Clear()
-	if stdout.truncated || len(stdout.Bytes()) > maxOpJSON {
+	if stdout.Truncated() || len(stdout.Bytes()) > maxOpJSON {
 		return nil, fmt.Errorf("op item get %s/%s: response exceeds maximum size (%d bytes)", vault, item, maxOpJSON)
 	}
 	var doc map[string]any

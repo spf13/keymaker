@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -113,5 +114,70 @@ func TestNegativeTimeoutAndLimitRejected(t *testing.T) {
 	_, stderr, code = runCode(t, nil, "backups", "list", "-f", path, "--limit", "-5")
 	if code != cmd.ExitUsage || !strings.Contains(stderr, "non-negative") {
 		t.Errorf("negative --limit: exit=%d stderr=%q", code, stderr)
+	}
+}
+
+// TestCrossProcessConcurrentRotations launches 6 real child CLI processes
+// concurrently rotating 6 distinct keys in the same local file and verifies
+// cross-process flock serialization preserves every single update without
+// leaving any sidecar lock or temp files behind.
+func TestCrossProcessConcurrentRotations(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		return
+	}
+	const procs = 6
+	dir := t.TempDir()
+	path := filepath.Join(dir, "shared.env")
+	var initial strings.Builder
+	for i := range procs {
+		fmt.Fprintf(&initial, "P_%d=old_%d\n", i, i)
+	}
+	if err := os.WriteFile(path, []byte(initial.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	for i := range procs {
+		key := fmt.Sprintf("P_%d", i)
+		val := fmt.Sprintf("PROC-ROTATED-%d", i)
+		wg.Go(func() {
+			child := exec.Command(os.Args[0])
+			child.Env = append(os.Environ(),
+				envRole+"="+roleCLI,
+				envCLIArgs+"=keys update "+key+" -f "+path+" --from - --json",
+			)
+			child.Stdin = strings.NewReader(val + "\n")
+			out, err := child.CombinedOutput()
+			if err != nil {
+				t.Errorf("child %s failed: %v\noutput: %s", key, err, out)
+				return
+			}
+			if strings.Contains(string(out), val) {
+				t.Errorf("child %s leaked secret in output: %s", key, out)
+			}
+		})
+	}
+	wg.Wait()
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range procs {
+		want := fmt.Sprintf("P_%d=PROC-ROTATED-%d\n", i, i)
+		if !strings.Contains(string(data), want) {
+			t.Errorf("cross-process lost update for P_%d; file:\n%s", i, data)
+		}
+	}
+	// Verify zero sidecar lock or temp files remain.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if name != "shared.env" && !strings.HasPrefix(name, "shared.env.bak-keymaker-") {
+			t.Errorf("unexpected leftover file: %s", name)
+		}
 	}
 }

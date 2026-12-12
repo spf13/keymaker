@@ -19,6 +19,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/spf13/keymaker/internal/limitedbuf"
 )
 
 // backupPrefix and backupStamp format backup names as
@@ -35,31 +37,6 @@ const (
 )
 
 var redactedBytes = []byte("[redacted]")
-
-// limitedBuffer captures up to max bytes and discards excess output so a
-// runaway remote cannot exhaust memory.
-type limitedBuffer struct {
-	buf       bytes.Buffer
-	max       int
-	truncated bool
-}
-
-func (l *limitedBuffer) Write(p []byte) (int, error) {
-	origLen := len(p)
-	if rem := l.max - l.buf.Len(); rem > 0 {
-		if len(p) > rem {
-			p = p[:rem]
-			l.truncated = true
-		}
-		_, _ = l.buf.Write(p)
-	} else if len(p) > 0 {
-		l.truncated = true
-	}
-	return origLen, nil
-}
-
-func (l *limitedBuffer) Bytes() []byte { return l.buf.Bytes() }
-func (l *limitedBuffer) Clear()        { clear(l.buf.Bytes()); l.buf.Reset() }
 
 var (
 	// ErrAuth means ssh could not authenticate to the host.
@@ -568,10 +545,10 @@ func (t Target) sshStdin(ctx context.Context, remote string, data []byte) ([]byt
 	}
 	cmd := exec.CommandContext(ctx, "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "--", t.host, remote)
 	cmd.WaitDelay = waitDelay
-	stdout := limitedBuffer{max: maxFileBytes + 1}
-	stderr := limitedBuffer{max: maxDiagBytes}
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	stdout := limitedbuf.New(maxFileBytes + 1)
+	stderr := limitedbuf.New(maxDiagBytes)
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 	if data != nil {
 		cmd.Stdin = bytes.NewReader(data)
 	}
@@ -583,7 +560,7 @@ func (t Target) sshStdin(ctx context.Context, remote string, data []byte) ([]byt
 		diag := scrubRemoteDiag(stderr.Bytes(), data)
 		return nil, fmt.Errorf("ssh %s: %w: %s", t.host, classifySSH(err, diag), diag)
 	}
-	if stdout.truncated || len(stdout.Bytes()) > maxFileBytes {
+	if stdout.Truncated() || len(stdout.Bytes()) > maxFileBytes {
 		stdout.Clear()
 		return nil, fmt.Errorf("ssh %s: remote output exceeds maximum size (%d bytes)", t.host, maxFileBytes)
 	}
