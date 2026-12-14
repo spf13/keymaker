@@ -60,7 +60,7 @@ func TestConcurrentCmdRun(t *testing.T) {
 		wg.Go(func() {
 			var out, errs bytes.Buffer
 			code := cmd.Run(context.Background(),
-				[]string{"keys", "update", key, "-f", path, "--from", "-", "--json"},
+				[]string{"set", key, "-f", path, "--from", "-", "--json"},
 				bytes.NewBufferString(secretVal+"\n"), &out, &errs)
 			if code != cmd.ExitOK {
 				t.Errorf("update %s exit=%d stderr=%q", key, code, errs.String())
@@ -79,7 +79,7 @@ func TestConcurrentCmdRun(t *testing.T) {
 		wg.Go(func() {
 			for range 10 {
 				var out, errs bytes.Buffer
-				code := cmd.Run(context.Background(), []string{"keys", "list", "-f", path, "--json"}, bytes.NewReader(nil), &out, &errs)
+				code := cmd.Run(context.Background(), []string{"list", "-f", path, "--json"}, bytes.NewReader(nil), &out, &errs)
 				if code != cmd.ExitOK || !json.Valid(out.Bytes()) {
 					t.Errorf("concurrent list exit=%d out=%q err=%q", code, out.String(), errs.String())
 					return
@@ -107,11 +107,11 @@ func TestNegativeTimeoutAndLimitRejected(t *testing.T) {
 	if err := os.WriteFile(path, []byte("KEY=1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, stderr, code := runCode(t, nil, "keys", "list", "-f", path, "--timeout", "-1s")
+	_, stderr, code := runCode(t, nil, "list", "-f", path, "--timeout", "-1s")
 	if code != cmd.ExitUsage || !strings.Contains(stderr, "non-negative") {
 		t.Errorf("negative --timeout: exit=%d stderr=%q", code, stderr)
 	}
-	_, stderr, code = runCode(t, nil, "backups", "list", "-f", path, "--limit", "-5")
+	_, stderr, code = runCode(t, nil, "backups", "-f", path, "--limit", "-5")
 	if code != cmd.ExitUsage || !strings.Contains(stderr, "non-negative") {
 		t.Errorf("negative --limit: exit=%d stderr=%q", code, stderr)
 	}
@@ -144,7 +144,7 @@ func TestCrossProcessConcurrentRotations(t *testing.T) {
 			child := exec.Command(os.Args[0])
 			child.Env = append(os.Environ(),
 				envRole+"="+roleCLI,
-				envCLIArgs+"=keys update "+key+" -f "+path+" --from - --json",
+				envCLIArgs+"=set "+key+" -f "+path+" --from - --json",
 			)
 			child.Stdin = strings.NewReader(val + "\n")
 			out, err := child.CombinedOutput()
@@ -178,6 +178,63 @@ func TestCrossProcessConcurrentRotations(t *testing.T) {
 		name := e.Name()
 		if name != "shared.env" && !strings.HasPrefix(name, "shared.env.bak-keymaker-") {
 			t.Errorf("unexpected leftover file: %s", name)
+		}
+	}
+}
+
+// TestCrossProcessFirstCreation launches several real CLI processes against
+// a file that does not exist yet. The exclusive first create plus the flock
+// on the new inode must keep every key: a lost update here would mean two
+// writers each built a file with only their own key.
+func TestCrossProcessFirstCreation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		return
+	}
+	// Distinct names: near-identical keys would (correctly) trip the typo
+	// guard while the file is still missing.
+	keys := []string{"ALPHA", "BRAVO", "CHARLIE", "DELTA", "ECHO", "FOXTROT"}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "brand-new.env")
+
+	var wg sync.WaitGroup
+	for i, key := range keys {
+		val := fmt.Sprintf("PROC-CREATED-%d", i)
+		wg.Go(func() {
+			child := exec.Command(os.Args[0])
+			child.Env = append(os.Environ(),
+				envRole+"="+roleCLI,
+				envCLIArgs+"=set "+key+" -f "+path+" --from - --json",
+			)
+			child.Stdin = strings.NewReader(val + "\n")
+			out, err := child.CombinedOutput()
+			if err != nil {
+				t.Errorf("child %s failed: %v\noutput: %s", key, err, out)
+				return
+			}
+			if strings.Contains(string(out), val) {
+				t.Errorf("child %s leaked secret in output: %s", key, out)
+			}
+		})
+	}
+	wg.Wait()
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, key := range keys {
+		want := fmt.Sprintf("%s=PROC-CREATED-%d\n", key, i)
+		if !strings.Contains(string(data), want) {
+			t.Errorf("first creation lost update for %s; file:\n%s", key, data)
+		}
+	}
+	if runtime.GOOS != "windows" {
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o600 {
+			t.Errorf("mode = %o, want 0600", fi.Mode().Perm())
 		}
 	}
 }

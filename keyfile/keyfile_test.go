@@ -152,12 +152,13 @@ func TestSetAdd(t *testing.T) {
 	path := filepath.Join(dir, "app.env")
 	writeFile(t, path, "OTHER=1\n", 0o600)
 	tgt, _ := target.Parse(path)
-	if _, err := Set(context.Background(), Request{Target: tgt, Key: "KEY", Value: secret.New("v")}); err == nil {
-		t.Fatal("missing key without --add succeeded")
+	res, err := Set(context.Background(), Request{Target: tgt, Key: "KEY", Value: secret.New("v")})
+	if err != nil || res.Action != Created || !res.Changed() {
+		t.Fatalf("upsert of a missing key = %+v, err = %v", res, err)
 	}
-	res, err := Set(context.Background(), Request{Target: tgt, Key: "KEY", Value: secret.New("v"), Create: true})
-	if err != nil || !res.Changed() {
-		t.Fatalf("Result = %+v, err = %v", res, err)
+	res, err = Set(context.Background(), Request{Target: tgt, Key: "KEY", Value: secret.New("v"), Policy: CreateOnly})
+	if !errors.Is(err, confedit.ErrKeyExists) {
+		t.Fatalf("create of an existing key = %+v, err = %v, want ErrKeyExists", res, err)
 	}
 	if got := readFile(t, path); got != "OTHER=1\nKEY=v\n" {
 		t.Errorf("file = %q", got)
@@ -209,10 +210,10 @@ func TestCreateAndUpdateContracts(t *testing.T) {
 	tgt, _ := target.Parse(path)
 	ctx := context.Background()
 
-	if _, err := Set(ctx, Request{Target: tgt, Key: "KEY", Value: secret.New("v"), Create: true}); !errors.Is(err, confedit.ErrKeyExists) {
+	if _, err := Set(ctx, Request{Target: tgt, Key: "KEY", Value: secret.New("v"), Policy: CreateOnly}); !errors.Is(err, confedit.ErrKeyExists) {
 		t.Errorf("create of existing key: err = %v, want ErrKeyExists", err)
 	}
-	if _, err := Set(ctx, Request{Target: tgt, Key: "NEW", Value: secret.New("v")}); !errors.Is(err, confedit.ErrMissingKey) {
+	if _, err := Set(ctx, Request{Target: tgt, Key: "NEW", Value: secret.New("v"), Policy: UpdateOnly}); !errors.Is(err, confedit.ErrMissingKey) {
 		t.Errorf("update of missing key: err = %v, want ErrMissingKey", err)
 	}
 	if got := readFile(t, path); got != "A=1\nKEY=old\n" {
@@ -222,7 +223,7 @@ func TestCreateAndUpdateContracts(t *testing.T) {
 	if err != nil || res.Action != Updated || res.Line != 2 {
 		t.Errorf("update = %+v, %v", res, err)
 	}
-	res, err = Set(ctx, Request{Target: tgt, Key: "NEW", Value: secret.New("n"), Create: true})
+	res, err = Set(ctx, Request{Target: tgt, Key: "NEW", Value: secret.New("n"), Policy: CreateOnly})
 	if err != nil || res.Action != Created || res.Line != 3 {
 		t.Errorf("create = %+v, %v", res, err)
 	}
@@ -292,5 +293,50 @@ func TestStopCauseWording(t *testing.T) {
 	_, err = Set(ctx, Request{Target: tgt, Key: "KEY", Value: secret.New("new")})
 	if err == nil || !strings.Contains(err.Error(), "stopped:") || strings.Contains(err.Error(), "gave up after --timeout") {
 		t.Errorf("cancel error = %v, want the stopped wording", err)
+	}
+}
+
+func TestSetCreatesMissingFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, ".env")
+	tgt, _ := target.Parse(path)
+	ctx := context.Background()
+
+	res, err := Set(ctx, Request{Target: tgt, Key: "KEY", Value: secret.New("v")})
+	if err == nil {
+		t.Fatal("a missing file was created without CreateFile")
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("err = %v, want not-exist", err)
+	}
+
+	res, err = Set(ctx, Request{Target: tgt, Key: "KEY", Value: secret.New("v"), CreateFile: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.NewFile || res.Action != Created || res.Backup != "" {
+		t.Errorf("Result = %+v, want a new file with no backup", res)
+	}
+	if got := readFile(t, path); got != "KEY=v\n" {
+		t.Errorf("file = %q", got)
+	}
+	checkMode := func(want os.FileMode) {
+		t.Helper()
+		if runtime.GOOS == "windows" {
+			return
+		}
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != want {
+			t.Errorf("mode = %o, want %o", fi.Mode().Perm(), want)
+		}
+	}
+	checkMode(0o600)
+
+	res, err = Set(ctx, Request{Target: tgt, Key: "KEY", Value: secret.New("v"), CreateFile: true, Policy: CreateOnly})
+	if !errors.Is(err, confedit.ErrKeyExists) {
+		t.Errorf("second create = %+v, %v", res, err)
 	}
 }

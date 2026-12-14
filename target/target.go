@@ -72,11 +72,27 @@ func Parse(spec string) (Target, error) {
 	if !remote {
 		return Target{path: spec}, nil
 	}
-	if err := validHost(host); err != nil {
+	if err := ValidHost(host); err != nil {
 		return Target{}, err
 	}
 	if path == "" {
 		return Target{}, fmt.Errorf("%w: %q needs a path after ':'", ErrBadTarget, spec)
+	}
+	return Target{host: host, path: path}, nil
+}
+
+// New builds the target host:path from its parts. Unlike Parse it never
+// guesses: a one-letter host stays a host (Parse would read it as a Windows
+// drive letter), and the path may contain a colon.
+func New(host, path string) (Target, error) {
+	if err := ValidHost(host); err != nil {
+		return Target{}, err
+	}
+	if path == "" {
+		return Target{}, fmt.Errorf("%w: %q needs a path after ':'", ErrBadTarget, host)
+	}
+	if strings.ContainsAny(path, "\x00\r\n") {
+		return Target{}, fmt.Errorf("%w: path contains control characters", ErrBadTarget)
 	}
 	return Target{host: host, path: path}, nil
 }
@@ -124,7 +140,11 @@ func splitRemote(spec string) (host, path string, remote bool) {
 // command line.
 var hostRE = regexp.MustCompile(`^(?:[A-Za-z0-9_][A-Za-z0-9_.-]*@)?(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9_][A-Za-z0-9_.-]*)$`)
 
-func validHost(host string) error {
+// ValidHost reports whether host is a host ssh can be given. The pattern is
+// checked directly, so a one-letter host is a host (not a drive letter) and
+// nothing starting with '-' or carrying shell syntax can reach ssh's own
+// option parsing.
+func ValidHost(host string) error {
 	if !hostRE.MatchString(host) {
 		return fmt.Errorf("%w: host %q", ErrBadTarget, host)
 	}
@@ -184,7 +204,7 @@ func (t Target) Read(ctx context.Context) (File, error) {
 	if !t.Remote() {
 		return readLocal(t.path)
 	}
-	data, err := t.ssh(ctx, "cat -- "+shQuote(t.path))
+	data, err := t.ssh(ctx, "cat -- "+shPath(t.path))
 	if err != nil {
 		return File{}, err
 	}
@@ -194,6 +214,16 @@ func (t Target) Read(ctx context.Context) (File, error) {
 		return File{}, err
 	}
 	return File{Data: data, Mode: mode}, nil
+}
+
+// ReadData reads the target file's bytes without also fetching its mode: one
+// ssh round trip instead of Read's two for callers that only parse content.
+func (t Target) ReadData(ctx context.Context) ([]byte, error) {
+	if !t.Remote() {
+		f, err := readLocal(t.path)
+		return f.Data, err
+	}
+	return t.ReadFile(ctx, t.path)
 }
 
 // ReadFile reads an arbitrary path on the target's host (used for backups).
@@ -208,7 +238,7 @@ func (t Target) ReadFile(ctx context.Context, path string) ([]byte, error) {
 		}
 		return f.Data, nil
 	}
-	return t.ssh(ctx, "cat -- "+shQuote(path))
+	return t.ssh(ctx, "cat -- "+shPath(path))
 }
 
 // Mode returns the file's permission bits.
@@ -227,7 +257,7 @@ func (t Target) Mode(ctx context.Context) (os.FileMode, error) {
 		return fi.Mode().Perm(), nil
 	}
 	// GNU stat first, BSD/macOS stat second.
-	out, err := t.ssh(ctx, "stat -c %a -- "+shQuote(t.path)+" 2>/dev/null || stat -f %Lp "+shQuote(t.path))
+	out, err := t.ssh(ctx, "stat -c %a -- "+shPath(t.path)+" 2>/dev/null || stat -f %Lp "+shPath(t.path))
 	if err != nil {
 		return 0, err
 	}
@@ -280,7 +310,7 @@ func (t Target) Write(ctx context.Context, data []byte, mode os.FileMode) error 
 // therefore never truncates the live file: the network transfer finishes
 // before the file is touched. The temp file is removed on every exit.
 func remoteWriteCmd(path string, size int, mode os.FileMode) string {
-	cmd := "umask 077; f=" + shQuote(path) +
+	cmd := "umask 077; f=" + shPath(path) +
 		`; t=$(mktemp "$(dirname -- "$f")/.keymaker.XXXXXX") || exit 1; trap 'rm -f -- "$t"' EXIT; ` +
 		`cat > "$t" && [ "$(wc -c < "$t" | tr -d ' ')" = ` + strconv.Itoa(size) + ` ] && cat -- "$t" > "$f"`
 	if mode != 0 {
@@ -377,7 +407,7 @@ func (t Target) Backup(ctx context.Context, data []byte) (string, error) {
 		if t.Remote() {
 			// Existence is checked with a machine-readable test rather than
 			// parsed shell error text, which differs per remote shell.
-			out, err := t.ssh(ctx, "if [ -e "+shQuote(name)+" ]; then echo y; fi")
+			out, err := t.ssh(ctx, "if [ -e "+shPath(name)+" ]; then echo y; fi")
 			if err != nil {
 				return "", fmt.Errorf("checking backup name %s: %w", name, err)
 			}
@@ -386,7 +416,7 @@ func (t Target) Backup(ctx context.Context, data []byte) (string, error) {
 			}
 			// set -C stays as the backstop against a concurrent writer;
 			// umask 077 pins mode 600.
-			if _, err := t.sshStdin(ctx, "set -C; umask 077; cat > "+shQuote(name), data); err != nil {
+			if _, err := t.sshStdin(ctx, "set -C; umask 077; cat > "+shPath(name), data); err != nil {
 				return "", fmt.Errorf("writing backup %s: %w", name, err)
 			}
 			return name, nil
@@ -489,13 +519,30 @@ func (t Target) Backups(ctx context.Context) ([]string, error) {
 		}
 		return names, nil
 	}
-	out, err := t.ssh(ctx, "ls -1d -- "+shQuote(pattern)+"* 2>/dev/null || true")
+	// A home-relative target lists from $HOME so the names come back in the
+	// same "~/" form the target uses.
+	cmd := "ls -1d -- " + shPath(pattern) + "* 2>/dev/null || true"
+	if rest, ok := strings.CutPrefix(pattern, "~/"); ok {
+		cmd = `cd "$HOME" && ls -1d -- ` + shPath(rest) + "* 2>/dev/null || true"
+	}
+	out, err := t.ssh(ctx, cmd)
 	if err != nil {
 		return nil, err
 	}
+	// The listing's form depends on the pattern: absolute names for an
+	// absolute pattern, home-relative names for a "~/" pattern, and plain
+	// relative names for a relative one (ssh starts in the remote home).
+	homeRelative := strings.HasPrefix(pattern, "~/")
 	var names []string
 	for _, name := range strings.Split(string(out), "\n") {
-		if name = strings.TrimSpace(name); strings.HasPrefix(name, pattern) && len(name) > len(pattern) {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		if homeRelative && !strings.HasPrefix(name, "/") && !strings.HasPrefix(name, "~") {
+			name = "~/" + name
+		}
+		if strings.HasPrefix(name, pattern) && len(name) > len(pattern) {
 			names = append(names, name)
 		}
 	}
@@ -690,4 +737,17 @@ func findClosingQuote(s []byte, q byte) int {
 // shQuote single-quotes s for a POSIX shell.
 func shQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// shPath quotes a remote path for the shell and expands a leading "~" from
+// the remote user's HOME. Single quotes suppress tilde expansion, so the
+// expansion is written as "$HOME"/ before the quoted remainder.
+func shPath(p string) string {
+	switch {
+	case p == "~":
+		return `"$HOME"`
+	case strings.HasPrefix(p, "~/"):
+		return `"$HOME"/` + shQuote(p[2:])
+	}
+	return shQuote(p)
 }

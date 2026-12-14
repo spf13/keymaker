@@ -46,41 +46,41 @@ func TestExitCodes(t *testing.T) {
 		retry bool
 	}{
 		{"bare", "", nil, []string{}, cmd.ExitOK, "", false},
-		{"help", "", nil, []string{"keys", "update", "--help"}, cmd.ExitOK, "", false},
+		{"help", "", nil, []string{"set", "--help"}, cmd.ExitOK, "", false},
 		{"version", "", nil, []string{"--version"}, cmd.ExitOK, "", false},
-		{"update", "v\n", nil, []string{"keys", "update", "KEY", "-f", env, "--from", "-"}, cmd.ExitOK, "", false},
-		{"unchanged", "v\n", nil, []string{"keys", "update", "KEY", "-f", env, "--from", "-"}, cmd.ExitOK, "", false},
-		{"preview", "w\n", nil, []string{"keys", "update", "KEY", "-f", env, "--from", "-", "--preview"}, cmd.ExitOK, "", false},
-		{"describe empty value", "", nil, []string{"keys", "describe", "EMPTY", "-f", env}, cmd.ExitOK, "", false},
-		{"list", "", nil, []string{"keys", "list", "-f", env}, cmd.ExitOK, "", false},
-		{"env file", "", map[string]string{"KEYMAKER_FILE": env}, []string{"keys", "describe", "KEY"}, cmd.ExitOK, "", false},
+		{"update", "v\n", nil, []string{"set", "KEY", "-f", env, "--from", "-"}, cmd.ExitOK, "", false},
+		{"unchanged", "v\n", nil, []string{"set", "KEY", "-f", env, "--from", "-"}, cmd.ExitOK, "", false},
+		{"preview", "w\n", nil, []string{"set", "KEY", "-f", env, "--from", "-", "--preview"}, cmd.ExitOK, "", false},
+		{"describe empty value", "", nil, []string{"describe", "EMPTY", "-f", env}, cmd.ExitOK, "", false},
+		{"list", "", nil, []string{"list", "-f", env}, cmd.ExitOK, "", false},
+		{"env file", "", map[string]string{"KEYMAKER_FILE": env}, []string{"describe", "KEY"}, cmd.ExitOK, "", false},
 
 		{"unknown command", "", nil, []string{"rotate"}, cmd.ExitUsage, "USAGE", false},
-		{"unknown flag", "", nil, []string{"keys", "list", "--bogus"}, cmd.ExitUsage, "USAGE", false},
-		{"missing KEY", "", nil, []string{"keys", "update", "-f", env}, cmd.ExitUsage, "USAGE", false},
-		{"two args", "", nil, []string{"keys", "update", "KEY", "EXTRA", "-f", env}, cmd.ExitUsage, "USAGE", false},
-		{"invalid key", "v\n", nil, []string{"keys", "update", "1BAD", "-f", env, "--from", "-"}, cmd.ExitUsage, "USAGE", false},
-		{"bad --from", "", nil, []string{"keys", "update", "KEY", "-f", env, "--from", "nope"}, cmd.ExitUsage, "USAGE", false},
-		{"bad --save", "v\n", nil, []string{"keys", "update", "KEY", "-f", env, "--from", "-", "--save", "vault/x"}, cmd.ExitUsage, "USAGE", false},
-		{"bad target host", "", nil, []string{"keys", "list", "-f", "-oProxy=x:/etc/a"}, cmd.ExitUsage, "USAGE", false},
-		{"no terminal", "", nil, []string{"keys", "update", "KEY", "-f", env}, cmd.ExitUsage, "INPUT_REQUIRED", false},
-		{"--no-input", "", nil, []string{"keys", "update", "KEY", "-f", env, "--no-input"}, cmd.ExitUsage, "INPUT_REQUIRED", false},
-		{"CI=true", "", map[string]string{"CI": "true"}, []string{"keys", "update", "KEY", "-f", env}, cmd.ExitUsage, "INPUT_REQUIRED", false},
-		{"empty stdin", "\n", nil, []string{"keys", "update", "KEY", "-f", env, "--from", "-"}, cmd.ExitUsage, "EMPTY_VALUE", false},
+		{"unknown flag", "", nil, []string{"list", "--bogus"}, cmd.ExitUsage, "USAGE", false},
+		{"missing KEY", "", nil, []string{"set", "-f", env}, cmd.ExitUsage, "USAGE", false},
+		{"two args", "", nil, []string{"set", "KEY", "EXTRA", "-f", env}, cmd.ExitUsage, "USAGE", false},
+		{"invalid key", "v\n", nil, []string{"set", "1BAD", "-f", env, "--from", "-"}, cmd.ExitUsage, "USAGE", false},
+		{"bad --from", "", nil, []string{"set", "KEY", "-f", env, "--from", "nope"}, cmd.ExitUsage, "USAGE", false},
+		{"bad --save", "v\n", nil, []string{"set", "KEY", "-f", env, "--from", "-", "--save", "vault/x"}, cmd.ExitUsage, "USAGE", false},
+		{"bad target host", "", nil, []string{"list", "-f", "-oProxy=x:/etc/a"}, cmd.ExitUsage, "USAGE", false},
+		{"no terminal", "", nil, []string{"set", "KEY", "-f", env}, cmd.ExitUsage, "INPUT_REQUIRED", false},
+		{"--no-input", "", nil, []string{"set", "KEY", "-f", env, "--no-input"}, cmd.ExitUsage, "INPUT_REQUIRED", false},
+		{"CI=true", "", map[string]string{"CI": "true"}, []string{"set", "KEY", "-f", env}, cmd.ExitUsage, "INPUT_REQUIRED", false},
+		{"empty stdin", "\n", nil, []string{"set", "KEY", "-f", env, "--from", "-"}, cmd.ExitUsage, "EMPTY_VALUE", false},
 
-		{"ssh auth", "", map[string]string{envSSHFail: "auth"}, []string{"keys", "list", "-f", "fakehost:/srv/app.env"}, cmd.ExitAuth, "SSH_AUTH", false},
+		{"ssh auth", "", map[string]string{envSSHFail: "auth"}, []string{"list", "-f", "fakehost:/srv/app.env"}, cmd.ExitAuth, "SSH_AUTH", false},
 
-		{"missing file", "", nil, []string{"keys", "list", "-f", missing}, cmd.ExitNotFound, "FILE_NOT_FOUND", false},
-		{"missing remote file", "", nil, []string{"keys", "list", "-f", "fakehost:/srv/nope.env"}, cmd.ExitNotFound, "FILE_NOT_FOUND", false},
-		{"update missing key", "v\n", nil, []string{"keys", "update", "ABSENT", "-f", env, "--from", "-"}, cmd.ExitNotFound, "KEY_NOT_FOUND", false},
-		{"describe missing key", "", nil, []string{"keys", "describe", "ABSENT", "-f", env}, cmd.ExitNotFound, "KEY_NOT_FOUND", false},
+		{"missing file", "", nil, []string{"list", "-f", missing}, cmd.ExitNotFound, "FILE_NOT_FOUND", false},
+		{"missing remote file", "", nil, []string{"list", "-f", "fakehost:/srv/nope.env"}, cmd.ExitNotFound, "FILE_NOT_FOUND", false},
+		{"update missing key", "v\n", nil, []string{"set", "ABSENT", "-f", env, "--from", "-", "--existing"}, cmd.ExitNotFound, "KEY_NOT_FOUND", false},
+		{"describe missing key", "", nil, []string{"describe", "ABSENT", "-f", env}, cmd.ExitNotFound, "KEY_NOT_FOUND", false},
 
-		{"create existing key", "v\n", nil, []string{"keys", "create", "KEY", "-f", env, "--from", "-"}, cmd.ExitConflict, "KEY_EXISTS", false},
-		{"duplicate key", "v\n", nil, []string{"keys", "update", "KEY", "-f", dup, "--from", "-"}, cmd.ExitConflict, "DUPLICATE_KEY", false},
-		{"unsupported line", "", nil, []string{"keys", "list", "-f", multi}, cmd.ExitConflict, "UNSUPPORTED_LINE", false},
-		{"unencodable value", "it's $HOME\n", nil, []string{"keys", "update", "KEY", "-f", env, "--from", "-"}, cmd.ExitConflict, "VALUE_UNENCODABLE", false},
+		{"create existing key", "v\n", nil, []string{"set", "KEY", "-f", env, "--from", "-", "--new"}, cmd.ExitConflict, "KEY_EXISTS", false},
+		{"duplicate key", "v\n", nil, []string{"set", "KEY", "-f", dup, "--from", "-"}, cmd.ExitConflict, "DUPLICATE_KEY", false},
+		{"unsupported line", "", nil, []string{"list", "-f", multi}, cmd.ExitConflict, "UNSUPPORTED_LINE", false},
+		{"unencodable value", "it's $HOME\n", nil, []string{"set", "KEY", "-f", env, "--from", "-"}, cmd.ExitConflict, "VALUE_UNENCODABLE", false},
 
-		{"host unreachable", "", map[string]string{envSSHFail: "unreachable"}, []string{"keys", "list", "-f", "fakehost:/srv/app.env"}, cmd.ExitFailure, "HOST_UNREACHABLE", true},
+		{"host unreachable", "", map[string]string{envSSHFail: "unreachable"}, []string{"list", "-f", "fakehost:/srv/app.env"}, cmd.ExitFailure, "HOST_UNREACHABLE", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -131,7 +131,7 @@ func TestPermissionDeniedExit3(t *testing.T) {
 	}
 	h := newHarness(t)
 	path := h.localFile(t, "app.env", "KEY=old\n", 0o000)
-	_, stderr, code := runCode(t, nil, "keys", "list", "-f", path, "--json")
+	_, stderr, code := runCode(t, nil, "list", "-f", path, "--json")
 	if code != cmd.ExitAuth || !strings.Contains(stderr, "PERMISSION_DENIED") {
 		t.Errorf("exit %d stderr %q, want %d PERMISSION_DENIED", code, stderr, cmd.ExitAuth)
 	}
@@ -144,27 +144,27 @@ func TestStreamsAreTyped(t *testing.T) {
 	path := h.localFile(t, "app.env", "KEY=old\nB=\n", 0o600)
 
 	t.Run("update text: result on stdout, stderr empty", func(t *testing.T) {
-		stdout, stderr, code := runCode(t, bytes.NewBufferString("v1\n"), "keys", "update", "KEY", "-f", path, "--from", "-")
+		stdout, stderr, code := runCode(t, bytes.NewBufferString("v1\n"), "set", "KEY", "-f", path, "--from", "-")
 		if code != 0 || stderr != "" || !strings.HasPrefix(stdout, "~ KEY") {
 			t.Errorf("code %d stdout %q stderr %q", code, stdout, stderr)
 		}
 	})
 	t.Run("preview: plan on stdout, hint on stderr", func(t *testing.T) {
-		stdout, stderr, code := runCode(t, bytes.NewBufferString("v2\n"), "keys", "update", "KEY", "-f", path, "--from", "-", "--preview")
+		stdout, stderr, code := runCode(t, bytes.NewBufferString("v2\n"), "set", "KEY", "-f", path, "--from", "-", "--preview")
 		if code != 0 || !strings.Contains(stdout, "+ backup") || strings.Contains(stdout, "Preview only") || !strings.Contains(stderr, "Preview only") {
 			t.Errorf("code %d stdout %q stderr %q", code, stdout, stderr)
 		}
 	})
 	t.Run("--json: one document on stdout, nothing on stderr", func(t *testing.T) {
 		for _, args := range [][]string{
-			{"keys", "update", "KEY", "-f", path, "--from", "-", "--json"},
-			{"keys", "update", "KEY", "-f", path, "--from", "-", "--json", "--preview"},
-			{"keys", "describe", "KEY", "-f", path, "--json"},
-			{"keys", "list", "-f", path, "--json"},
-			{"backups", "list", "-f", path, "--json"},
+			{"set", "KEY", "-f", path, "--from", "-", "--json"},
+			{"set", "KEY", "-f", path, "--from", "-", "--json", "--preview"},
+			{"describe", "KEY", "-f", path, "--json"},
+			{"list", "-f", path, "--json"},
+			{"backups", "-f", path, "--json"},
 			{"version", "--json"},
-			{"help", "keys", "--json"},
-			{"keys", "update", "--help", "--json"},
+			{"help", "list", "--json"},
+			{"set", "--help", "--json"},
 		} {
 			stdout, stderr, code := runCode(t, bytes.NewBufferString("v3\n"), args...)
 			if code != 0 || stderr != "" || !json.Valid([]byte(stdout)) {
@@ -173,27 +173,28 @@ func TestStreamsAreTyped(t *testing.T) {
 		}
 	})
 	t.Run("--quiet: nothing at all on success", func(t *testing.T) {
-		stdout, stderr, code := runCode(t, bytes.NewBufferString("v4\n"), "keys", "update", "KEY", "-f", path, "--from", "-", "-q")
+		stdout, stderr, code := runCode(t, bytes.NewBufferString("v4\n"), "set", "KEY", "-f", path, "--from", "-", "-q")
 		if code != 0 || stdout != "" || stderr != "" {
 			t.Errorf("code %d stdout %q stderr %q", code, stdout, stderr)
 		}
 	})
 	t.Run("--verbose: steps on stderr, wins over -q", func(t *testing.T) {
-		stdout, stderr, code := runCode(t, bytes.NewBufferString("v5\n"), "keys", "update", "KEY", "-f", path, "--from", "-", "-q", "-v")
+		stdout, stderr, code := runCode(t, bytes.NewBufferString("v5\n"), "set", "KEY", "-f", path, "--from", "-", "-q", "-v")
 		if code != 0 || !strings.Contains(stderr, "writing") || !strings.HasPrefix(stdout, "~ KEY") {
 			t.Errorf("code %d stdout %q stderr %q", code, stdout, stderr)
 		}
 	})
 	t.Run("--quiet: data still prints", func(t *testing.T) {
-		stdout, stderr, code := runCode(t, nil, "keys", "list", "-f", path, "-q")
-		if code != 0 || stderr != "" || !strings.HasPrefix(stdout, "KEY\t1\tset\n") {
+		stdout, stderr, code := runCode(t, nil, "list", "-f", path, "-q")
+		if code != 0 || stderr != "" || !strings.HasPrefix(stdout, path+"\tKEY\t1\tset\n") {
 			t.Errorf("code %d stdout %q stderr %q", code, stdout, stderr)
 		}
 	})
 	t.Run("piped list: tab-separated records, no header", func(t *testing.T) {
-		stdout, _, _ := runCode(t, nil, "keys", "list", "-f", path)
-		if stdout != "KEY\t1\tset\nB\t2\tempty\n" {
-			t.Errorf("stdout = %q", stdout)
+		stdout, _, _ := runCode(t, nil, "list", "-f", path)
+		want := path + "\tKEY\t1\tset\n" + path + "\tB\t2\tempty\n"
+		if stdout != want {
+			t.Errorf("stdout = %q, want %q", stdout, want)
 		}
 	})
 }
@@ -203,20 +204,46 @@ func TestStreamsAreTyped(t *testing.T) {
 func TestEmptyStates(t *testing.T) {
 	h := newHarness(t)
 	path := h.localFile(t, "empty.env", "# nothing here\n", 0o600)
-	for _, args := range [][]string{{"keys", "list"}, {"backups", "list"}} {
-		args = append(args, "-f", path)
+
+	// An explicit empty file: piped is 0 bytes; JSON names the file with no
+	// keys; a terminal shows its header.
+	for _, args := range [][]string{{"list", "-f", path}} {
 		stdout, stderr, code := runCode(t, nil, args...)
 		if code != 0 || stdout != "" || stderr != "" {
 			t.Errorf("%v piped: code %d stdout %q stderr %q", args, code, stdout, stderr)
 		}
 		stdout, _, code = runCode(t, nil, append(args, "--json")...)
-		if code != 0 || strings.TrimSpace(stdout) != "[]" {
-			t.Errorf("%v --json: code %d stdout %q", args, code, stdout)
+		var files []map[string]any
+		if err := json.Unmarshal([]byte(stdout), &files); code != 0 || err != nil || len(files) != 1 || len(files[0]["keys"].([]any)) != 0 {
+			t.Errorf("%v --json: code %d stdout %q err %v", args, code, stdout, err)
 		}
 		var out ttyBuffer
-		if code := cmd.Run(t.Context(), args, bytes.NewReader(nil), &out, &bytes.Buffer{}); code != 0 || !strings.HasPrefix(out.String(), "No ") {
+		if code := cmd.Run(t.Context(), args, bytes.NewReader(nil), &out, &bytes.Buffer{}, cmd.WithUserConfigDir(t.TempDir())); code != 0 || !strings.Contains(out.String(), path) {
 			t.Errorf("%v tty: code %d stdout %q", args, code, out.String())
 		}
+	}
+
+	// No backups and no discovered files are the plain empty states.
+	stdout, stderr, code := runCode(t, nil, "backups", "-f", path)
+	if code != 0 || stdout != "" || stderr != "" {
+		t.Errorf("backups piped: code %d stdout %q stderr %q", code, stdout, stderr)
+	}
+	stdout, _, code = runCode(t, nil, "backups", "-f", path, "--json")
+	if code != 0 || strings.TrimSpace(stdout) != "[]" {
+		t.Errorf("backups --json: code %d stdout %q", code, stdout)
+	}
+	var out ttyBuffer
+	if code := cmd.Run(t.Context(), []string{"backups", "-f", path}, bytes.NewReader(nil), &out, &bytes.Buffer{}, cmd.WithUserConfigDir(t.TempDir())); code != 0 || !strings.HasPrefix(out.String(), "No backups of ") {
+		t.Errorf("backups tty: code %d stdout %q", code, out.String())
+	}
+
+	var empty ttyBuffer
+	if code := cmd.Run(t.Context(), []string{"list"}, bytes.NewReader(nil), &empty, &bytes.Buffer{}, cmd.WithDir(t.TempDir()), cmd.WithUserConfigDir(t.TempDir())); code != 0 || !strings.HasPrefix(empty.String(), "No secret files found") {
+		t.Errorf("list tty empty dir: code %d stdout %q", code, empty.String())
+	}
+	empty.Reset()
+	if code := cmd.Run(t.Context(), []string{"list", "--json"}, bytes.NewReader(nil), &empty, &bytes.Buffer{}, cmd.WithDir(t.TempDir()), cmd.WithUserConfigDir(t.TempDir())); code != 0 || strings.TrimSpace(empty.String()) != "[]" {
+		t.Errorf("list --json empty dir: code %d stdout %q", code, empty.String())
 	}
 }
 
@@ -237,8 +264,8 @@ func TestColorOnlyOnATerminal(t *testing.T) {
 		Write([]byte) (int, error)
 		String() string
 	}, extra ...string) string {
-		args := append([]string{"keys", "describe", "KEY", "-f", path}, extra...)
-		if code := cmd.Run(t.Context(), args, bytes.NewReader(nil), stdout, &bytes.Buffer{}); code != 0 {
+		args := append([]string{"describe", "KEY", "-f", path}, extra...)
+		if code := cmd.Run(t.Context(), args, bytes.NewReader(nil), stdout, &bytes.Buffer{}, cmd.WithUserConfigDir(t.TempDir())); code != 0 {
 			t.Fatalf("exit %d", code)
 		}
 		return stdout.String()
@@ -296,8 +323,8 @@ func TestHelp(t *testing.T) {
 		walk([]byte(stdout))
 	})
 	t.Run("--help is complete, -h is terse", func(t *testing.T) {
-		full, _, _ := runCode(t, nil, "keys", "update", "--help")
-		terse, _, _ := runCode(t, nil, "keys", "update", "-h")
+		full, _, _ := runCode(t, nil, "set", "--help")
+		terse, _, _ := runCode(t, nil, "set", "-h")
 		if !strings.Contains(full, "Docs: https://") || !strings.Contains(full, "The value comes from --from") {
 			t.Errorf("--help incomplete: %q", full)
 		}
@@ -306,7 +333,7 @@ func TestHelp(t *testing.T) {
 		}
 	})
 	t.Run("help topic", func(t *testing.T) {
-		stdout, _, code := runCode(t, nil, "help", "keys", "describe")
+		stdout, _, code := runCode(t, nil, "help", "describe")
 		if code != 0 || !strings.Contains(stdout, "describe KEY") {
 			t.Errorf("code %d stdout %q", code, stdout)
 		}
@@ -316,19 +343,19 @@ func TestHelp(t *testing.T) {
 		}
 	})
 	t.Run("typo suggests", func(t *testing.T) {
-		_, stderr, _ := runCode(t, nil, "key", "list")
-		if !strings.Contains(stderr, "keys") {
+		_, stderr, _ := runCode(t, nil, "lst")
+		if !strings.Contains(stderr, "list") {
 			t.Errorf("stderr %q", stderr)
 		}
-		_, stderr, _ = runCode(t, nil, "keys", "list", "--jsn")
+		_, stderr, _ = runCode(t, nil, "list", "--jsn")
 		if !strings.Contains(stderr, "did you mean --json") {
 			t.Errorf("stderr %q", stderr)
 		}
-		_, stderr, code := runCode(t, nil, "keys", "updat", "KEY")
-		if code != cmd.ExitUsage || !strings.Contains(stderr, "Did you mean this?") || !strings.Contains(stderr, "update") {
-			t.Errorf("subcommand typo: exit %d stderr %q", code, stderr)
+		_, stderr, code := runCode(t, nil, "keys", "update", "KEY")
+		if code != cmd.ExitUsage || !strings.Contains(stderr, "keymaker set") {
+			t.Errorf("legacy command: exit %d stderr %q", code, stderr)
 		}
-		_, stderr, code = runCode(t, nil, "keys", "list", "extra-arg")
+		_, stderr, code = runCode(t, nil, "list", "extra-arg")
 		if code != cmd.ExitUsage || !strings.Contains(stderr, "takes no arguments") {
 			t.Errorf("extra argument: exit %d stderr %q", code, stderr)
 		}
@@ -344,7 +371,7 @@ func TestHelp(t *testing.T) {
 	t.Run("dynamic key completion", func(t *testing.T) {
 		h := newHarness(t)
 		path := h.localFile(t, "app.env", "ALPHA=1\nBETA=2\n", 0o600)
-		stdout, _, _ := runCode(t, nil, "__complete", "keys", "update", "-f", path, "")
+		stdout, _, _ := runCode(t, nil, "__complete", "set", "-f", path, "")
 		if !strings.Contains(stdout, "ALPHA") || !strings.Contains(stdout, "BETA") {
 			t.Errorf("completion = %q", stdout)
 		}
@@ -363,7 +390,7 @@ func TestPreviewTouchesNothing(t *testing.T) {
 	t.Setenv(envOpEditOut, editOut)
 	path := h.localFile(t, "app.env", "KEY=old\n", 0o644)
 
-	stdout, stderr, code := runCode(t, bytes.NewBufferString(sentinel+"\n"), "keys", "update", "KEY", "-f", path,
+	stdout, stderr, code := runCode(t, bytes.NewBufferString(sentinel+"\n"), "set", "KEY", "-f", path,
 		"--from", "-", "--copy", "--save", "op://Personal/api/apikey", "--restart", "app.service", "--preview")
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, stderr)
@@ -408,7 +435,7 @@ func TestSinksWaitForPreconditions(t *testing.T) {
 	t.Setenv(envClipOut, clipOut)
 	t.Setenv(envOpEditOut, editOut)
 	path := h.localFile(t, "app.env", "OTHER=1\n", 0o600)
-	_, _, code := runCode(t, nil, "keys", "update", "KEY", "-f", path,
+	_, _, code := runCode(t, nil, "set", "KEY", "-f", path, "--existing",
 		"--from", "random", "--copy", "--save", "op://Personal/api/apikey")
 	if code != cmd.ExitNotFound {
 		t.Fatalf("exit %d, want %d", code, cmd.ExitNotFound)
@@ -426,7 +453,7 @@ func TestRemoteShortWriteLeavesFileIntact(t *testing.T) {
 	h := newHarness(t)
 	remote := h.remoteFile(t, "/srv/app.env", "KEY=old\nOTHER=1\n", 0o600)
 	t.Setenv("KEYMAKER_TEST_ECHO_STDERR", "short")
-	_, stderr, code := runCode(t, bytes.NewBufferString(sentinel+"\n"), "keys", "update", "KEY", "-f", "fakehost:/srv/app.env", "--from", "-")
+	_, stderr, code := runCode(t, bytes.NewBufferString(sentinel+"\n"), "set", "KEY", "-f", "fakehost:/srv/app.env", "--from", "-")
 	if code != cmd.ExitFailure {
 		t.Fatalf("exit %d, want %d: %s", code, cmd.ExitFailure, stderr)
 	}
@@ -442,7 +469,7 @@ func TestRemoteShortWriteLeavesFileIntact(t *testing.T) {
 func TestCreate(t *testing.T) {
 	h := newHarness(t)
 	path := h.localFile(t, "app.env", "export A=1\n", 0o600)
-	stdout, _, code := runCode(t, bytes.NewBufferString("v\n"), "keys", "create", "NEW", "-f", path, "--from", "-", "--json")
+	stdout, _, code := runCode(t, bytes.NewBufferString("v\n"), "set", "NEW", "-f", path, "--from", "-", "--json")
 	if code != 0 {
 		t.Fatalf("exit %d", code)
 	}
@@ -469,17 +496,17 @@ func TestSentinelNewPaths(t *testing.T) {
 		stdin string
 		args  []string
 	}{
-		{sentinel + "\n", []string{"keys", "create", "NEW", "-f", path, "--from", "-", "-v"}},
-		{sentinel + "\n", []string{"keys", "update", "KEY", "-f", "fakehost:/srv/app.env", "--from", "-", "-v", "--json"}},
-		{"", []string{"keys", "list", "-f", path}},
-		{"", []string{"keys", "list", "-f", path, "--json"}},
-		{"", []string{"keys", "describe", "KEY", "-f", path}},
-		{"", []string{"keys", "describe", "DUP", "-f", path, "--json"}},
-		{sentinel + "\n", []string{"keys", "update", "DUP", "-f", path, "--from", "-"}},
-		{sentinel + "\n", []string{"keys", "create", "KEY", "-f", path, "--from", "-", "--json"}},
-		{sentinel + "'$\n", []string{"keys", "update", "NEW", "-f", path, "--from", "-", "--json"}},
-		{"", []string{"backups", "list", "-f", path}},
-		{"", []string{"keys", "describe", "KEY", "-f", "fakehost:/srv/app.env", "--debug"}},
+		{sentinel + "\n", []string{"set", "NEW", "-f", path, "--from", "-", "-v"}},
+		{sentinel + "\n", []string{"set", "KEY", "-f", "fakehost:/srv/app.env", "--from", "-", "-v", "--json"}},
+		{"", []string{"list", "-f", path}},
+		{"", []string{"list", "-f", path, "--json"}},
+		{"", []string{"describe", "KEY", "-f", path}},
+		{"", []string{"describe", "DUP", "-f", path, "--json"}},
+		{sentinel + "\n", []string{"set", "DUP", "-f", path, "--from", "-"}},
+		{sentinel + "\n", []string{"set", "KEY", "-f", path, "--from", "-", "--json"}},
+		{sentinel + "'$\n", []string{"set", "NEW", "-f", path, "--from", "-", "--json"}},
+		{"", []string{"backups", "-f", path}},
+		{"", []string{"describe", "KEY", "-f", "fakehost:/srv/app.env", "--debug"}},
 	}
 	for _, r := range runs {
 		stdout, stderr, _ := runCode(t, bytes.NewBufferString(r.stdin), r.args...)
@@ -501,7 +528,7 @@ func TestUnchangedSkipsSinks(t *testing.T) {
 	t.Setenv(envClipOut, clipOut)
 	t.Setenv(envOpEditOut, editOut)
 	path := h.localFile(t, "app.env", "KEY=same\n", 0o600)
-	stdout, _, code := runCode(t, bytes.NewBufferString("same\n"), "keys", "update", "KEY", "-f", path,
+	stdout, _, code := runCode(t, bytes.NewBufferString("same\n"), "set", "KEY", "-f", path,
 		"--from", "-", "--copy", "--save", "op://Personal/api/apikey", "--json")
 	if code != 0 {
 		t.Fatalf("exit %d", code)
@@ -517,26 +544,28 @@ func TestUnchangedSkipsSinks(t *testing.T) {
 	}
 }
 
-// TestTerminalRendering pins the human table of keys list and the printed
-// paths of backups list.
+// TestTerminalRendering pins the human table of list and the printed
+// paths of backups.
 func TestTerminalRendering(t *testing.T) {
 	h := newHarness(t)
 	path := h.localFile(t, "app.env", "API_KEY=x\nEMPTY=\n", 0o600)
 	var out ttyBuffer
-	if code := cmd.Run(t.Context(), []string{"keys", "list", "-f", path, "--no-color"}, bytes.NewReader(nil), &out, &bytes.Buffer{}); code != 0 {
+	if code := cmd.Run(t.Context(), []string{"list", "-f", path, "--no-color"}, bytes.NewReader(nil), &out, &bytes.Buffer{}, cmd.WithUserConfigDir(t.TempDir())); code != 0 {
 		t.Fatalf("exit %d", code)
 	}
-	want := "KEY      LINE  VALUE\nAPI_KEY  1     ✓ set\nEMPTY    2     ✗ empty\n"
-	if out.String() != want {
-		t.Errorf("table =\n%q\nwant\n%q", out.String(), want)
+	got := out.String()
+	for _, want := range []string{path + " (0600)\n", "  API_KEY  line 1  ✓ set\n", "  EMPTY    line 2  ✗ empty\n"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("table missing %q:\n%s", want, got)
+		}
 	}
-	if _, _, code := runCode(t, bytes.NewBufferString("y\n"), "keys", "update", "API_KEY", "-f", path, "--from", "-"); code != 0 {
+	if _, _, code := runCode(t, bytes.NewBufferString("y\n"), "set", "API_KEY", "-f", path, "--from", "-"); code != 0 {
 		t.Fatal(code)
 	}
 	backups, _ := filepath.Glob(path + ".bak-keymaker-*")
-	stdout, _, code := runCode(t, nil, "backups", "list", "-f", path)
+	stdout, _, code := runCode(t, nil, "backups", "-f", path)
 	if code != 0 || len(backups) != 1 || stdout != backups[0]+"\n" {
-		t.Errorf("backups list = %q (exit %d), want %v", stdout, code, backups)
+		t.Errorf("backups = %q (exit %d), want %v", stdout, code, backups)
 	}
 }
 
@@ -560,8 +589,8 @@ func TestTimeoutBoundsStdin(t *testing.T) {
 	var out, errs bytes.Buffer
 	start := time.Now()
 	code := cmd.Run(t.Context(),
-		[]string{"keys", "update", "KEY", "-f", path, "--from", "-", "--timeout", "100ms", "--json"},
-		slowReader{delay: 2 * time.Second, data: "late\n"}, &out, &errs)
+		[]string{"set", "KEY", "-f", path, "--from", "-", "--timeout", "100ms", "--json"},
+		slowReader{delay: 2 * time.Second, data: "late\n"}, &out, &errs, cmd.WithUserConfigDir(t.TempDir()))
 	elapsed := time.Since(start)
 
 	if code != cmd.ExitFailure {
@@ -590,7 +619,7 @@ func TestTimeoutBoundsStdin(t *testing.T) {
 
 // TestStdinFileHint: -f - is refused with an explanation, not a touch hint.
 func TestStdinFileHint(t *testing.T) {
-	_, stderr, code := runCode(t, nil, "keys", "list", "-f", "-")
+	_, stderr, code := runCode(t, nil, "list", "-f", "-")
 	if code != cmd.ExitNotFound {
 		t.Fatalf("exit = %d, want %d; stderr %q", code, cmd.ExitNotFound, stderr)
 	}

@@ -55,7 +55,7 @@ func TestPromptHiddenOnPty(t *testing.T) {
 	child.Env = append(os.Environ(), "CI=", // GitHub Actions sets CI=true, which disables prompts
 
 		envRole+"="+roleCLI,
-		envCLIArgs+"=keys update KEY -f "+path,
+		envCLIArgs+"=set KEY -f "+path,
 	)
 	master, err := pty.Start(child)
 	if err != nil {
@@ -131,7 +131,7 @@ func TestPromptCtrlC(t *testing.T) {
 	}
 	child := exec.Command(os.Args[0])
 	child.Env = append(os.Environ(), "CI=", // GitHub Actions sets CI=true, which disables prompts
-		envRole+"="+roleCLI, envCLIArgs+"=keys update KEY -f "+path)
+		envRole+"="+roleCLI, envCLIArgs+"=set KEY -f "+path)
 	child.Stdin, child.Stdout, child.Stderr = slave, slave, slave
 	child.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
 	if err := child.Start(); err != nil {

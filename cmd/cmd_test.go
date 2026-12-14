@@ -100,12 +100,21 @@ func runCLI(t *testing.T, stdin *bytes.Buffer, args ...string) (stdout, stderr s
 // runCode runs keymaker in-process and returns the exit code.
 func runCode(t *testing.T, stdin *bytes.Buffer, args ...string) (stdout, stderr string, code int) {
 	t.Helper()
+	// Each run gets its own empty working directory, so a test can never
+	// pick up the repository's files through auto-discovery.
+	return runCodeIn(t, t.TempDir(), stdin, args...)
+}
+
+// runCodeIn runs keymaker with dir as its working directory.
+func runCodeIn(t *testing.T, dir string, stdin *bytes.Buffer, args ...string) (stdout, stderr string, code int) {
+	t.Helper()
 	var out, errs bytes.Buffer
 	var in io.Reader = bytes.NewReader(nil)
 	if stdin != nil {
 		in = stdin
 	}
-	code = cmd.Run(context.Background(), args, in, &out, &errs)
+	code = cmd.Run(context.Background(), args, in, &out, &errs,
+		cmd.WithDir(dir), cmd.WithUserConfigDir(t.TempDir()))
 	return out.String(), errs.String(), code
 }
 
@@ -172,7 +181,7 @@ func TestSetStdinLocal(t *testing.T) {
 	h := newHarness(t)
 	path := h.localFile(t, "app.env", "KEY=old\n", 0o644)
 
-	stdout, stderr, err := runCLI(t, bytes.NewBufferString(sentinel+"\n"), "keys", "update", "KEY", "-f", path, "--from", "-")
+	stdout, stderr, err := runCLI(t, bytes.NewBufferString(sentinel+"\n"), "set", "KEY", "-f", path, "--from", "-")
 	if err != nil {
 		t.Fatalf("set failed: %v\nstderr: %s", err, stderr)
 	}
@@ -197,7 +206,7 @@ func TestSentinelNeverPrinted(t *testing.T) {
 	t.Run("stdin local", func(t *testing.T) {
 		h := newHarness(t)
 		path := h.localFile(t, "app.env", "KEY=old\n", 0o600)
-		stdout, stderr, err := runCLI(t, bytes.NewBufferString(sentinel+"\n"), "keys", "update", "KEY", "-f", path, "--from", "-")
+		stdout, stderr, err := runCLI(t, bytes.NewBufferString(sentinel+"\n"), "set", "KEY", "-f", path, "--from", "-")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -207,7 +216,7 @@ func TestSentinelNeverPrinted(t *testing.T) {
 	t.Run("stdin json", func(t *testing.T) {
 		h := newHarness(t)
 		path := h.localFile(t, "app.env", "KEY=old\n", 0o600)
-		stdout, stderr, err := runCLI(t, bytes.NewBufferString(sentinel+"\n"), "keys", "update", "KEY", "-f", path, "--from", "-", "--json")
+		stdout, stderr, err := runCLI(t, bytes.NewBufferString(sentinel+"\n"), "set", "KEY", "-f", path, "--from", "-", "--json")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -224,7 +233,7 @@ func TestSentinelNeverPrinted(t *testing.T) {
 	t.Run("stdin preview json", func(t *testing.T) {
 		h := newHarness(t)
 		path := h.localFile(t, "app.env", "KEY=old\n", 0o600)
-		stdout, stderr, err := runCLI(t, bytes.NewBufferString(sentinel+"\n"), "keys", "update", "KEY", "-f", path, "--from", "-", "--json", "--preview")
+		stdout, stderr, err := runCLI(t, bytes.NewBufferString(sentinel+"\n"), "set", "KEY", "-f", path, "--from", "-", "--json", "--preview")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -244,7 +253,7 @@ func TestSentinelNeverPrinted(t *testing.T) {
 	t.Run("stdin over ssh", func(t *testing.T) {
 		h := newHarness(t)
 		h.remoteFile(t, "/srv/app.env", "KEY=old\n", 0o644)
-		stdout, stderr, err := runCLI(t, bytes.NewBufferString(sentinel+"\n"), "keys", "update", "KEY", "-f", "fakehost:/srv/app.env", "--from", "-")
+		stdout, stderr, err := runCLI(t, bytes.NewBufferString(sentinel+"\n"), "set", "KEY", "-f", "fakehost:/srv/app.env", "--from", "-")
 		if err != nil {
 			t.Fatalf("set failed: %v\nstderr: %s", err, stderr)
 		}
@@ -261,7 +270,7 @@ func TestSentinelNeverPrinted(t *testing.T) {
 		opFixture(t, t.TempDir())
 		t.Setenv(envOpValue, sentinel)
 		path := h.localFile(t, "app.env", "KEY=old\n", 0o600)
-		stdout, stderr, err := runCLI(t, nil, "keys", "update", "KEY", "-f", path, "--from", "op://Personal/api/apikey")
+		stdout, stderr, err := runCLI(t, nil, "set", "KEY", "-f", path, "--from", "op://Personal/api/apikey")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -283,7 +292,7 @@ func TestSentinelNeverPrinted(t *testing.T) {
 		t.Setenv(envOpEditOut, editOut)
 
 		path := h.localFile(t, "app.env", "KEY=old\n", 0o600)
-		stdout, stderr, err := runCLI(t, nil, "keys", "update", "KEY", "-f", path,
+		stdout, stderr, err := runCLI(t, nil, "set", "KEY", "-f", path,
 			"--from", "random:hex:32", "--copy", "--save", "op://Personal/api/apikey", "--json")
 		if err != nil {
 			t.Fatalf("set failed: %v\nstderr: %s", err, stderr)
@@ -322,7 +331,7 @@ func TestSentinelNeverPrinted(t *testing.T) {
 		h := newHarness(t)
 		t.Setenv("KEYMAKER_TEST_ECHO_STDERR", "1")
 		h.remoteFile(t, "/srv/app.env", "KEY=old\n", 0o600)
-		_, _, err := runCLI(t, bytes.NewBufferString(sentinel+"\n"), "keys", "update", "KEY", "-f", "fakehost:/srv/app.env", "--from", "-")
+		_, _, err := runCLI(t, bytes.NewBufferString(sentinel+"\n"), "set", "KEY", "-f", "fakehost:/srv/app.env", "--from", "-")
 		if err == nil {
 			t.Fatal("set succeeded against a failing remote")
 		}
@@ -339,7 +348,7 @@ func TestSentinelNeverPrinted(t *testing.T) {
 		h := newHarness(t)
 		t.Setenv("KEYMAKER_TEST_ECHO_STDERR", "line")
 		h.remoteFile(t, "/srv/app.env", "KEY=old\nOTHER=1\n", 0o600)
-		_, _, err := runCLI(t, bytes.NewBufferString(sentinel+"\n"), "keys", "update", "KEY", "-f", "fakehost:/srv/app.env", "--from", "-")
+		_, _, err := runCLI(t, bytes.NewBufferString(sentinel+"\n"), "set", "KEY", "-f", "fakehost:/srv/app.env", "--from", "-")
 		if err == nil {
 			t.Fatal("set succeeded against a failing remote")
 		}
@@ -354,7 +363,7 @@ func TestSentinelNeverPrinted(t *testing.T) {
 	t.Run("remote path with spaces and quotes", func(t *testing.T) {
 		h := newHarness(t)
 		h.remoteFile(t, "/srv/my app's.env", "KEY=old\n", 0o600)
-		stdout, stderr, err := runCLI(t, bytes.NewBufferString("v1\n"), "keys", "update", "KEY", "-f", "fakehost:/srv/my app's.env", "--from", "-")
+		stdout, stderr, err := runCLI(t, bytes.NewBufferString("v1\n"), "set", "KEY", "-f", "fakehost:/srv/my app's.env", "--from", "-")
 		if err != nil {
 			t.Fatalf("set failed: %v\nstderr: %s", err, stderr)
 		}
@@ -370,7 +379,7 @@ func TestSentinelNeverPrinted(t *testing.T) {
 	t.Run("check", func(t *testing.T) {
 		h := newHarness(t)
 		path := h.localFile(t, "app.env", "KEY="+sentinel+"\n", 0o600)
-		stdout, stderr, err := runCLI(t, nil, "keys", "describe", "KEY", "-f", path, "--json")
+		stdout, stderr, err := runCLI(t, nil, "describe", "KEY", "-f", path, "--json")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -405,7 +414,7 @@ func TestSetRemoteOverSSH(t *testing.T) {
 	h := newHarness(t)
 	h.remoteFile(t, "/srv/app.env", "KEY=old\nOTHER=1\n", 0o644)
 
-	stdout, _, err := runCLI(t, bytes.NewBufferString("v1\n"), "keys", "update", "KEY", "-f", "fakehost:/srv/app.env", "--from", "-")
+	stdout, _, err := runCLI(t, bytes.NewBufferString("v1\n"), "set", "KEY", "-f", "fakehost:/srv/app.env", "--from", "-")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -429,7 +438,7 @@ func TestSetRemoteOverSSH(t *testing.T) {
 	}
 
 	// Second run: a second backup, the first untouched.
-	if _, _, err := runCLI(t, bytes.NewBufferString("v2\n"), "keys", "update", "KEY", "-f", "fakehost:/srv/app.env", "--from", "-"); err != nil {
+	if _, _, err := runCLI(t, bytes.NewBufferString("v2\n"), "set", "KEY", "-f", "fakehost:/srv/app.env", "--from", "-"); err != nil {
 		t.Fatal(err)
 	}
 	backups, _ = filepath.Glob(remotePath + ".bak-keymaker-*")
@@ -441,10 +450,10 @@ func TestSetRemoteOverSSH(t *testing.T) {
 func TestCheckRemote(t *testing.T) {
 	h := newHarness(t)
 	h.remoteFile(t, "/srv/app.env", "KEY=old\n", 0o644)
-	if _, _, err := runCLI(t, bytes.NewBufferString("new\n"), "keys", "update", "KEY", "-f", "fakehost:/srv/app.env", "--from", "-"); err != nil {
+	if _, _, err := runCLI(t, bytes.NewBufferString("new\n"), "set", "KEY", "-f", "fakehost:/srv/app.env", "--from", "-"); err != nil {
 		t.Fatal(err)
 	}
-	stdout, _, err := runCLI(t, nil, "keys", "describe", "KEY", "-f", "fakehost:/srv/app.env")
+	stdout, _, err := runCLI(t, nil, "describe", "KEY", "-f", "fakehost:/srv/app.env")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -457,7 +466,7 @@ func TestCheckRemote(t *testing.T) {
 			t.Errorf("stdout missing %q: %q", want, stdout)
 		}
 	}
-	if _, _, code := runCode(t, nil, "keys", "describe", "ABSENT", "-f", "fakehost:/srv/app.env"); code != cmd.ExitNotFound {
+	if _, _, code := runCode(t, nil, "describe", "ABSENT", "-f", "fakehost:/srv/app.env"); code != cmd.ExitNotFound {
 		t.Errorf("describe of a missing key exit = %d, want %d", code, cmd.ExitNotFound)
 	}
 }
@@ -466,7 +475,7 @@ func TestRestartRemote(t *testing.T) {
 	h := newHarness(t)
 	h.remoteFile(t, "/srv/app.env", "KEY=old\n", 0o600)
 	stdout, _, err := runCLI(t, bytes.NewBufferString("new\n"),
-		"keys", "update", "KEY", "-f", "fakehost:/srv/app.env", "--from", "-", "--restart", "app.service")
+		"set", "KEY", "-f", "fakehost:/srv/app.env", "--from", "-", "--restart", "app.service")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -488,7 +497,7 @@ func TestPromptRefusesWithoutTTY(t *testing.T) {
 	h := newHarness(t)
 	path := h.localFile(t, "app.env", "KEY=old\n", 0o600)
 	// SetIn is a bytes.Buffer, not a *os.File: the prompt must refuse.
-	_, _, err := runCLI(t, bytes.NewBufferString("would-be-secret\n"), "keys", "update", "KEY", "-f", path)
+	_, _, err := runCLI(t, bytes.NewBufferString("would-be-secret\n"), "set", "KEY", "-f", path)
 	if err == nil {
 		t.Fatal("prompt without a terminal succeeded")
 	}
@@ -504,7 +513,7 @@ func TestPromptRefusesWithoutTTY(t *testing.T) {
 func TestDuplicateKeyFails(t *testing.T) {
 	h := newHarness(t)
 	path := h.localFile(t, "app.env", "KEY=1\nKEY=2\n", 0o600)
-	_, _, err := runCLI(t, bytes.NewBufferString("v\n"), "keys", "update", "KEY", "-f", path, "--from", "-")
+	_, _, err := runCLI(t, bytes.NewBufferString("v\n"), "set", "KEY", "-f", path, "--from", "-")
 	if err == nil {
 		t.Fatal("duplicate key succeeded")
 	}
@@ -520,10 +529,10 @@ func TestDuplicateKeyFails(t *testing.T) {
 func TestKeepModeAndAddFlags(t *testing.T) {
 	h := newHarness(t)
 	path := h.localFile(t, "app.env", "OTHER=1\n", 0o640)
-	if _, _, err := runCLI(t, bytes.NewBufferString("v\n"), "keys", "update", "KEY", "-f", path, "--from", "-"); err == nil {
-		t.Fatal("missing key without --add succeeded")
+	if _, _, code := runCode(t, bytes.NewBufferString("v\n"), "set", "KEY", "-f", path, "--from", "-", "--existing"); code != cmd.ExitNotFound {
+		t.Fatalf("--existing on a missing key: exit %d, want %d", code, cmd.ExitNotFound)
 	}
-	if _, _, err := runCLI(t, bytes.NewBufferString("v\n"), "keys", "create", "KEY", "-f", path, "--from", "-", "--keep-mode"); err != nil {
+	if _, _, err := runCLI(t, bytes.NewBufferString("v\n"), "set", "KEY", "-f", path, "--from", "-", "--keep-mode"); err != nil {
 		t.Fatal(err)
 	}
 	data, _ := os.ReadFile(path)
@@ -540,7 +549,7 @@ func TestCopyFromAnySource(t *testing.T) {
 	clipOut := filepath.Join(t.TempDir(), "clip.txt")
 	t.Setenv(envClipOut, clipOut)
 	path := h.localFile(t, "app.env", "KEY=old\n", 0o600)
-	stdout, stderr, err := runCLI(t, bytes.NewBufferString(sentinel+"\n"), "keys", "update", "KEY", "-f", path, "--from", "-", "--copy")
+	stdout, stderr, err := runCLI(t, bytes.NewBufferString(sentinel+"\n"), "set", "KEY", "-f", path, "--from", "-", "--copy")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -563,9 +572,9 @@ func TestRotkeyFlagsPointToReplacements(t *testing.T) {
 		"--from-op":  "--from op://",
 		"--clip":     "--copy",
 		"--save-op":  "--save op://",
-		"--add":      "keys create",
+		"--add":      "--new",
 	} {
-		_, stderr, code := runCode(t, nil, "keys", "update", "KEY", "-f", path, flag)
+		_, stderr, code := runCode(t, nil, "set", "KEY", "-f", path, flag)
 		if code != cmd.ExitUsage {
 			t.Errorf("%s: exit %d, want %d", flag, code, cmd.ExitUsage)
 		}
@@ -578,7 +587,7 @@ func TestRotkeyFlagsPointToReplacements(t *testing.T) {
 	}
 	// A legacy flag before the subcommand still names its replacement:
 	// Cobra otherwise reports the token after it as an unknown command.
-	_, stderr, code := runCode(t, nil, "--dry-run", "keys", "update", "KEY", "-f", path)
+	_, stderr, code := runCode(t, nil, "--dry-run", "set", "KEY", "-f", path)
 	if code != cmd.ExitUsage || !strings.Contains(stderr, "use --preview") {
 		t.Errorf("pre-subcommand --dry-run: exit %d stderr %q", code, stderr)
 	}

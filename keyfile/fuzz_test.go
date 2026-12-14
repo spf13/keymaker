@@ -62,14 +62,14 @@ func FuzzCorruptKeyfileSetCheckList(f *testing.F) {
 		checkLeak("Check", err)
 
 		// Preview must never modify the file or write backups.
-		_, err = Set(ctx, Request{Target: tgt, Key: key, Value: v, Create: create, Preview: true})
+		_, err = Set(ctx, Request{Target: tgt, Key: key, Value: v, Policy: fuzzPolicy(create), Preview: true})
 		checkLeak("Set(preview)", err)
 		if afterPreview, rerr := os.ReadFile(path); rerr != nil || !bytes.Equal(afterPreview, content) {
 			t.Fatalf("Preview mutated file: err=%v", rerr)
 		}
 
 		// Real Set.
-		res, err := Set(ctx, Request{Target: tgt, Key: key, Value: v, Create: create})
+		res, err := Set(ctx, Request{Target: tgt, Key: key, Value: v, Policy: fuzzPolicy(create)})
 		checkLeak("Set", err)
 		if err != nil {
 			return
@@ -113,4 +113,12 @@ func FuzzCorruptKeyfileSetCheckList(f *testing.F) {
 			t.Fatalf("Check after Set = %+v (secret empty=%v)", chk, secretStr == "")
 		}
 	})
+}
+
+// fuzzPolicy maps the fuzzer's bool to the two policies it exercises.
+func fuzzPolicy(create bool) Policy {
+	if create {
+		return CreateOnly
+	}
+	return Upsert
 }

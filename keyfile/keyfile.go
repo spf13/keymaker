@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 
 	"github.com/spf13/keymaker/confedit"
@@ -20,9 +21,12 @@ type Request struct {
 	Target target.Target
 	Key    string
 	Value  secret.Value
-	// Create adds a key the file must not have yet; otherwise the key must
-	// already exist and its value is replaced.
-	Create bool
+	// Policy says whether the key must be new, must already exist, or
+	// either.
+	Policy Policy
+	// CreateFile creates the target when it does not exist yet. Without it
+	// a missing file is an error.
+	CreateFile bool
 	// KeepMode keeps the file's current mode instead of setting 0600.
 	KeepMode bool
 	// Preview reports the change without writing the file or a backup.
@@ -33,6 +37,18 @@ type Request struct {
 	// writing, restarting). It never receives the value.
 	Progress func(string)
 }
+
+// Policy constrains what Set may do with the key.
+type Policy int
+
+const (
+	// Upsert creates the key when it is missing and replaces it otherwise.
+	Upsert Policy = iota
+	// CreateOnly refuses a key the file already has.
+	CreateOnly
+	// UpdateOnly refuses a key the file does not have.
+	UpdateOnly
+)
 
 // Action is what happened to the key.
 type Action string
@@ -61,6 +77,8 @@ type Result struct {
 	Preview    bool
 	Restart    string
 	Restarted  string
+	// NewFile reports that the target did not exist and Set created it.
+	NewFile bool
 }
 
 // Changed reports whether the file's bytes change.
@@ -96,6 +114,7 @@ func Set(ctx context.Context, req Request) (Result, error) {
 	// concurrent callers cannot lose updates. The lock is released before
 	// optional service restarts.
 	var unlock func()
+	var claimed bool
 	if !req.Preview && !req.Target.Remote() {
 		var err error
 		unlock, err = localLocks.lock(ctx, req.Target.Path())
@@ -110,11 +129,48 @@ func Set(ctx context.Context, req Request) (Result, error) {
 				unlock()
 			}
 		}()
+		if req.CreateFile {
+			// A lock on a file that does not exist covers no inode, so two
+			// first-ever writers could each build a file with only their
+			// own key. Create the file exclusively first, then take the
+			// flock on the inode that now exists; the loser re-locks and
+			// reads the winner's file.
+			var cleanup func()
+			claimed, cleanup, err = claimFile(req.Target.Path())
+			if err != nil {
+				return res, err
+			}
+			unlock()
+			unlock = nil
+			unlock, err = localLocks.lock(ctx, req.Target.Path())
+			if err != nil {
+				if ctx.Err() != nil {
+					return res, stopCause(ctx)
+				}
+				return res, err
+			}
+			if claimed {
+				// A failed run must not leave the empty file the claim
+				// created. The cleanup runs before the deferred unlock, so
+				// it still holds the flock, and it only removes the very
+				// inode this call created.
+				defer func() { cleanup() }()
+			}
+		}
 	}
 	req.progress("reading %s", res.File)
 	cur, err := req.Target.Read(ctx)
 	if err != nil {
-		return res, err
+		if !req.CreateFile || !errors.Is(err, fs.ErrNotExist) {
+			return res, err
+		}
+		// A file that does not exist yet is an empty document: the key can
+		// be created, and there is nothing to back up.
+		cur = target.File{}
+		res.NewFile = true
+	}
+	if claimed && len(cur.Data) == 0 {
+		res.NewFile = true
 	}
 	defer clear(cur.Data)
 	res.ModeBefore = cur.Mode
@@ -128,19 +184,19 @@ func Set(ctx context.Context, req Request) (Result, error) {
 		return res, fmt.Errorf("%s: %w", res.File, err)
 	}
 	switch {
-	case req.Create && found.Line > 0:
+	case req.Policy == CreateOnly && found.Line > 0:
 		res.Line = found.Line
 		return res, fmt.Errorf("%w: %s is on line %d of %s", confedit.ErrKeyExists, req.Key, found.Line, res.File)
-	case !req.Create && found.Line == 0:
+	case req.Policy == UpdateOnly && found.Line == 0:
 		return res, fmt.Errorf("%w: %s in %s", confedit.ErrMissingKey, req.Key, res.File)
 	}
-	changed, err := doc.Set(req.Key, req.Value, req.Create)
+	changed, err := doc.Set(req.Key, req.Value, true)
 	if err != nil {
 		return res, fmt.Errorf("%s: %w", res.File, err)
 	}
 	res.Line = found.Line
 	res.Action = Updated
-	if req.Create {
+	if found.Line == 0 {
 		res.Line = doc.Lines()
 		res.Action = Created
 	}
@@ -149,7 +205,7 @@ func Set(ctx context.Context, req Request) (Result, error) {
 		return res, nil
 	}
 	mode := os.FileMode(0o600)
-	if req.KeepMode {
+	if req.KeepMode && !res.NewFile {
 		mode = cur.Mode
 	}
 	res.ModeAfter = mode
@@ -163,21 +219,26 @@ func Set(ctx context.Context, req Request) (Result, error) {
 	if err := ctx.Err(); err != nil {
 		return res, stopCause(ctx)
 	}
-	req.progress("backing up %s", res.File)
-	bak, err := req.Target.Backup(ctx, cur.Data)
-	if err != nil {
-		return res, err
-	}
-	res.Backup = bak
-	if err := ctx.Err(); err != nil {
-		return res, fmt.Errorf("%w (backup kept at %s)", stopCause(ctx), bak)
+	if !res.NewFile {
+		req.progress("backing up %s", res.File)
+		bak, err := req.Target.Backup(ctx, cur.Data)
+		if err != nil {
+			return res, err
+		}
+		res.Backup = bak
+		if err := ctx.Err(); err != nil {
+			return res, fmt.Errorf("%w (backup kept at %s)", stopCause(ctx), bak)
+		}
 	}
 	req.progress("writing %s", res.File)
 	out := doc.Bytes()
 	err = req.Target.Write(ctx, out, mode)
 	clear(out)
 	if err != nil {
-		return res, fmt.Errorf("%w (backup kept at %s)", err, bak)
+		if res.Backup != "" {
+			return res, fmt.Errorf("%w (backup kept at %s)", err, res.Backup)
+		}
+		return res, err
 	}
 	if unlock != nil {
 		unlock()
@@ -192,6 +253,33 @@ func Set(ctx context.Context, req Request) (Result, error) {
 		res.Restarted = state
 	}
 	return res, nil
+}
+
+// claimFile creates path exclusively when it is missing, mode 600, and
+// reports whether this call created it. Any other failure is left for the
+// read or write to report with its own context.
+func claimFile(path string) (bool, func(), error) {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		// Exists, or an error the read or write will report with context.
+		return false, nil, nil
+	}
+	fi, statErr := f.Stat()
+	if err := f.Close(); err != nil {
+		// The file was just created exclusively, so it is ours to unlink:
+		// an empty 0600 file nobody wrote would look like a configured
+		// secret file on the next run.
+		_ = os.Remove(path)
+		return true, nil, err
+	}
+	if statErr != nil {
+		return true, func() { _ = os.Remove(path) }, nil
+	}
+	return true, func() {
+		if cur, err := os.Stat(path); err == nil && os.SameFile(fi, cur) {
+			_ = os.Remove(path)
+		}
+	}, nil
 }
 
 // CheckResult reports what check found. It never contains the value.
@@ -255,12 +343,12 @@ func List(ctx context.Context, t target.Target) ([]confedit.Key, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, stopCause(ctx)
 	}
-	cur, err := t.Read(ctx)
+	data, err := t.ReadData(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer clear(cur.Data)
-	doc, err := confedit.Parse(cur.Data)
+	defer clear(data)
+	doc, err := confedit.Parse(data)
 	if err != nil {
 		return nil, fmt.Errorf("parsing %s: %w", t, err)
 	}

@@ -4,10 +4,12 @@
 package cmd
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"strings"
@@ -15,6 +17,8 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
+
+	"github.com/spf13/keymaker/config"
 )
 
 // version is stamped at release time with -ldflags.
@@ -23,7 +27,9 @@ var version = "dev"
 // docsBase is the root of the versioned web docs printed under every help.
 const docsBase = "https://github.com/spf13/keymaker/blob/"
 
-// globals holds the persistent flags every command shares.
+// globals holds the persistent flags, the resolved configuration and the
+// working directory every command shares. One is built per command tree, so
+// concurrent callers never share state.
 type globals struct {
 	json    bool
 	noColor bool
@@ -36,17 +42,89 @@ type globals struct {
 	cancel context.CancelFunc
 	// terseHelp is set when help was asked for with -h rather than --help.
 	terseHelp bool
+
+	// dir is the working directory discovery and the project config use.
+	dir string
+	// loader reads the layered config; nil means the platform default.
+	loader *config.Loader
+	// cfg is the merged config, loaded at most once per run.
+	cfg     config.Config
+	cfgDone bool
+	cfgErr  error
+
+	// promptIn buffers prompt answers for the whole run.
+	promptIn *bufio.Reader
+	// resolvedFile is the target a command settled on, for next-step hints
+	// when -f was not typed.
+	resolvedFile string
+}
+
+// Option configures a command tree. Options exist for embedding and tests;
+// the shipped binary uses the defaults.
+type Option func(*globals)
+
+// WithDir makes discovery and the project config use dir instead of the
+// process working directory.
+func WithDir(dir string) Option {
+	return func(g *globals) { g.dir = dir }
+}
+
+// WithUserConfigDir overrides the per-user config directory, which is
+// otherwise the platform default ($XDG_CONFIG_HOME, ~/Library/Application
+// Support, or %AppData%).
+func WithUserConfigDir(dir string) Option {
+	return func(g *globals) {
+		g.loader = config.NewLoader(configPath(dir))
+	}
+}
+
+// WithConfigLoader injects the layered config loader.
+func WithConfigLoader(l *config.Loader) Option {
+	return func(g *globals) { g.loader = l }
+}
+
+func configPath(dir string) string {
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, "keymaker", "config.yaml")
+}
+
+// loadConfig reads the layered config once per run. Every command that needs
+// defaults calls it; the others never touch the disk.
+func (g *globals) loadConfig() (config.Config, error) {
+	if !g.cfgDone {
+		g.cfgDone = true
+		loader := g.loader
+		if loader == nil {
+			loader = config.NewLoader("")
+		}
+		g.cfg, _, g.cfgErr = loader.Load(g.dir)
+	}
+	return g.cfg, g.cfgErr
+}
+
+// note prints one discovery or resolution step on stderr under --verbose.
+func (g *globals) note(c *cobra.Command, format string, args ...any) {
+	if !g.verbose {
+		return
+	}
+	p := newPalette(c.ErrOrStderr(), g.noColor)
+	_, _ = fmt.Fprintf(c.ErrOrStderr(), "%s %s\n", p.dim("›"), fmt.Sprintf(format, args...))
 }
 
 // NewRootCmd builds the keymaker command tree. Callers drive it with
 // SetArgs/SetIn/SetOut/SetErr; Run adds exit codes and error rendering.
-func NewRootCmd() *cobra.Command {
-	_, root := newRoot()
+func NewRootCmd(opts ...Option) *cobra.Command {
+	_, root := newRoot(opts)
 	return root
 }
 
-func newRoot() (*globals, *cobra.Command) {
-	g := &globals{}
+func newRoot(opts []Option) (*globals, *cobra.Command) {
+	g := &globals{dir: "."}
+	for _, opt := range opts {
+		opt(g)
+	}
 	root := &cobra.Command{
 		Use:   "keymaker",
 		Short: "Set secrets in config files without ever showing them",
@@ -55,12 +133,12 @@ locally or on a POSIX host over ssh. The value never appears on screen, in
 process arguments, in logs, or in output: it travels from its source to the
 file over pipes only. Every change backs the file up first.`,
 		Example: examples(
-			"Replace a key's value, typing it at a hidden prompt",
-			"keymaker keys update API_KEY -f .env",
+			"Set a key in .env, typing its value at a hidden prompt",
+			"keymaker set API_KEY",
 			"Agent: rotate a key on a remote host to a new random value, JSON result",
-			"keymaker keys update SESSION_SECRET -f web01:/etc/app.env --from random --json",
-			"See what a change would do, without writing anything",
-			"keymaker keys update API_KEY -f .env --from - --preview < new-key.txt",
+			"keymaker set SESSION_SECRET -H myhost -f /etc/app.env --from random --json",
+			"See what every discovered secret file holds, never a value",
+			"keymaker list --json",
 		),
 		Version:       versionString(),
 		SilenceUsage:  true,
@@ -97,13 +175,17 @@ file over pipes only. Every change backs the file up first.`,
 		&cobra.Group{ID: "resources", Title: "Resources:"},
 		&cobra.Group{ID: "other", Title: "Other:"},
 	)
-	keys := newKeysCmd(g)
-	keys.GroupID = "resources"
+	set := newSetCmd(g)
+	set.GroupID = "resources"
+	describe := newDescribeCmd(g)
+	describe.GroupID = "resources"
+	list := newListCmd(g)
+	list.GroupID = "resources"
 	backups := newBackupsCmd(g)
 	backups.GroupID = "resources"
 	ver := newVersionCmd(g)
 	ver.GroupID = "other"
-	root.AddCommand(keys, backups, ver)
+	root.AddCommand(set, describe, list, backups, ver)
 	root.SetHelpCommandGroupID("other")
 	root.SetCompletionCommandGroupID("other")
 	root.SetHelpCommand(newHelpCmd(g))
@@ -166,8 +248,12 @@ func flagLabel(f *pflag.Flag) string {
 // Run executes keymaker with args and returns the process exit code. It is
 // the only entry point: main and the tests both go through it, so exit codes
 // and error rendering are tested exactly as shipped.
-func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) (code int) {
-	g, root := newRoot()
+func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, opts ...Option) (code int) {
+	g, root := newRoot(opts)
+	if e := legacyCommand(args); e != nil {
+		writeError(stderr, e, g.json || hasFlag(args, "--json"), newPalette(stderr, g.noColor || hasFlag(args, "--no-color")))
+		return e.ExitCode
+	}
 	root.SetArgs(args)
 	root.SetIn(stdin)
 	root.SetOut(stdout)
@@ -213,9 +299,9 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	e, ok := errors.AsType[*Error](err)
 	if !ok {
 		if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
-			e = classify(ran, causeOf(ctx, err))
+			e = classify(g, ran, causeOf(ctx, err))
 		} else if ranCommand(ran) {
-			e = classify(ran, err)
+			e = classify(g, ran, err)
 		} else if name, hint, found := legacyFlag(args); found {
 			e = usageError(ran, fmt.Errorf("unknown flag: --%s; use %s", name, hint))
 		} else {
@@ -363,7 +449,7 @@ func newHelpCmd(g *globals) *cobra.Command {
 		Long:  "Help prints the help for any command. With --json it prints the command's\nflags, examples and subcommands as JSON, for agents.",
 		Example: examples(
 			"Human",
-			"keymaker help keys update",
+			"keymaker help set",
 			"Agent: the whole command tree as JSON",
 			"keymaker help --json",
 		),
