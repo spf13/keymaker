@@ -114,7 +114,7 @@ func Set(ctx context.Context, req Request) (Result, error) {
 	// concurrent callers cannot lose updates. The lock is released before
 	// optional service restarts.
 	var unlock func()
-	var claimed bool
+	var claimed, relocked bool
 	if !req.Preview && !req.Target.Remote() {
 		var err error
 		unlock, err = localLocks.lock(ctx, req.Target.Path())
@@ -140,6 +140,20 @@ func Set(ctx context.Context, req Request) (Result, error) {
 			if err != nil {
 				return res, err
 			}
+			if claimed {
+				// A failed run must not leave the empty file the claim
+				// created, including a failed re-lock below. The cleanup
+				// runs before the deferred unlock; on the re-lock failure
+				// path no flock is held, so there it only removes the file
+				// while it is still empty and still this claim's inode.
+				defer func() {
+					if relocked {
+						cleanup()
+						return
+					}
+					cleanupClaim(req.Target.Path(), cleanup)
+				}()
+			}
 			unlock()
 			unlock = nil
 			unlock, err = localLocks.lock(ctx, req.Target.Path())
@@ -149,13 +163,7 @@ func Set(ctx context.Context, req Request) (Result, error) {
 				}
 				return res, err
 			}
-			if claimed {
-				// A failed run must not leave the empty file the claim
-				// created. The cleanup runs before the deferred unlock, so
-				// it still holds the flock, and it only removes the very
-				// inode this call created.
-				defer func() { cleanup() }()
-			}
+			relocked = true
 		}
 	}
 	req.progress("reading %s", res.File)
@@ -253,6 +261,18 @@ func Set(ctx context.Context, req Request) (Result, error) {
 		res.Restarted = state
 	}
 	return res, nil
+}
+
+// cleanupClaim runs a claim's cleanup where the inode flock is not held:
+// the file is removed only while it is still empty and still the inode the
+// claim made. Another first writer can take the freed inode and fill it, and
+// removing it then would delete that writer's key.
+func cleanupClaim(path string, cleanup func()) {
+	fi, err := os.Stat(path)
+	if err != nil || fi.Size() != 0 {
+		return
+	}
+	cleanup()
 }
 
 // claimFile creates path exclusively when it is missing, mode 600, and
