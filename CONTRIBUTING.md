@@ -39,3 +39,11 @@ product, not decoration. Add a test with every behavior change.
 
 By contributing you agree that your contribution is licensed under the
 Mozilla Public License 2.0, the same terms as the project ([LICENSE](LICENSE)).
+
+## Developer Certificate of Origin (DCO)
+
+All contributions must include a [Developer Certificate of Origin (DCO) 1.1](https://developercertificate.org/) sign-off in each commit message (`git commit -s`), certifying that you have the right to submit the code under this project's license. There is no CLA.
+
+```bash
+git commit -s -m "Your commit message"
+```
