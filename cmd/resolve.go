@@ -406,9 +406,9 @@ func closeKeys(keys []confedit.Key, key string) []nearKey {
 		}
 		var d int
 		if asciiKey && isASCII(k.Name) {
-			d = levenshteinUpperASCII(upper, k.Name, 2)
+			d = editDistance(upper, k.Name, 2, true)
 		} else {
-			d = levenshtein(upper, strings.ToUpper(k.Name))
+			d = editDistance(upper, strings.ToUpper(k.Name), 0, false)
 		}
 		if d <= 2 {
 			near = append(near, nearKey{name: k.Name, line: k.Line, dist: d})
@@ -442,10 +442,16 @@ func upperASCII(b byte) byte {
 	return b
 }
 
-// levenshteinUpperASCII returns the edit distance between already-uppercased
-// ASCII string a and ASCII string b, or limit+1 when the distance exceeds limit.
-func levenshteinUpperASCII(a, b string, limit int) int {
-	if len(a)-len(b) > limit || len(b)-len(a) > limit {
+// editDistance returns the Levenshtein distance between a and b. With fold,
+// ASCII letters compare case-insensitively, so a caller needs no uppercased
+// copy. limit > 0 bounds the work: the result is limit+1 as soon as the
+// distance provably exceeds limit. The shorter string drives the DP row, so
+// a long key compared to a short one stores only the short row's cells.
+func editDistance(a, b string, limit int, fold bool) int {
+	if len(a) < len(b) {
+		a, b = b, a
+	}
+	if limit > 0 && len(a)-len(b) > limit {
 		return limit + 1
 	}
 	if len(b) == 0 {
@@ -465,11 +471,18 @@ func levenshteinUpperASCII(a, b string, limit int) int {
 	}
 	for i := 1; i <= len(a); i++ {
 		ai := a[i-1]
+		if fold {
+			ai = upperASCII(ai)
+		}
 		cur[0] = i
 		rowMin := i
 		for j := 1; j <= len(b); j++ {
+			bj := b[j-1]
+			if fold {
+				bj = upperASCII(bj)
+			}
 			cost := 1
-			if ai == upperASCII(b[j-1]) {
+			if ai == bj {
 				cost = 0
 			}
 			v := min(prev[j]+1, cur[j-1]+1, prev[j-1]+cost)
@@ -478,7 +491,7 @@ func levenshteinUpperASCII(a, b string, limit int) int {
 				rowMin = v
 			}
 		}
-		if rowMin > limit {
+		if limit > 0 && rowMin > limit {
 			return limit + 1
 		}
 		prev, cur = cur, prev

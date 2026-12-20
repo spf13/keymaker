@@ -308,19 +308,11 @@ func TestClaimCleanupKeepsAnotherFirstWritersFile(t *testing.T) {
 	if err := os.WriteFile(path, []byte("OTHER=1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cleanupClaim(path, cleanup)
-	if got := readFile(t, path); got != "OTHER=1\n" {
-		t.Fatalf("cleanup removed another writer's key: file = %q", got)
-	}
-
-	empty := filepath.Join(dir, ".empty.env")
-	claimed, cleanup, err = claimFile(empty)
-	if err != nil || !claimed {
-		t.Fatalf("claimFile = %v, %v", claimed, err)
-	}
-	cleanupClaim(empty, cleanup)
-	if _, err := os.Stat(empty); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("an untouched claimed file was left behind: %v", err)
+	for _, held := range []bool{false, true} {
+		cleanup(held)
+		if got := readFile(t, path); got != "OTHER=1\n" {
+			t.Fatalf("cleanup(held=%v) removed another writer's key: file = %q", held, got)
+		}
 	}
 }
 

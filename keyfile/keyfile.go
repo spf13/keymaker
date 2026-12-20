@@ -135,24 +135,17 @@ func Set(ctx context.Context, req Request) (Result, error) {
 			// own key. Create the file exclusively first, then take the
 			// flock on the inode that now exists; the loser re-locks and
 			// reads the winner's file.
-			var cleanup func()
+			var cleanup func(bool)
 			claimed, cleanup, err = claimFile(req.Target.Path())
 			if err != nil {
 				return res, err
 			}
 			if claimed {
 				// A failed run must not leave the empty file the claim
-				// created, including a failed re-lock below. The cleanup
-				// runs before the deferred unlock; on the re-lock failure
-				// path no flock is held, so there it only removes the file
-				// while it is still empty and still this claim's inode.
-				defer func() {
-					if relocked {
-						cleanup()
-						return
-					}
-					cleanupClaim(req.Target.Path(), cleanup)
-				}()
+				// created, including a failed re-lock below: the cleanup
+				// re-locks before removing, and leaves the file alone when
+				// it cannot prove the file is still the claim's.
+				defer func() { cleanup(relocked) }()
 			}
 			unlock()
 			unlock = nil
@@ -263,22 +256,26 @@ func Set(ctx context.Context, req Request) (Result, error) {
 	return res, nil
 }
 
-// cleanupClaim runs a claim's cleanup where the inode flock is not held:
-// the file is removed only while it is still empty and still the inode the
-// claim made. Another first writer can take the freed inode and fill it, and
-// removing it then would delete that writer's key.
-func cleanupClaim(path string, cleanup func()) {
-	fi, err := os.Stat(path)
-	if err != nil || fi.Size() != 0 {
+// removeClaimHeld removes a claim while its inode flock is held: only while
+// path still names the claim's inode and that file is still empty. Lstat,
+// never Stat, so a symlink placed at path is left alone. Another first writer
+// can take a freed inode and fill it, and removing it then would delete that
+// writer's key.
+func removeClaimHeld(path string, claim os.FileInfo) {
+	cur, err := os.Lstat(path)
+	if err != nil || !os.SameFile(claim, cur) || cur.Size() != 0 {
 		return
 	}
-	cleanup()
+	_ = os.Remove(path)
 }
 
 // claimFile creates path exclusively when it is missing, mode 600, and
 // reports whether this call created it. Any other failure is left for the
-// read or write to report with its own context.
-func claimFile(path string) (bool, func(), error) {
+// read or write to report with its own context. The cleanup takes whether the
+// caller holds the inode flock: held, it trusts the lock and checks the inode;
+// not held, it re-locks the inode non-blockingly first, so it never unlinks a
+// file a competing writer has taken.
+func claimFile(path string) (bool, func(locked bool), error) {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		// Exists, or an error the read or write will report with context.
@@ -293,12 +290,14 @@ func claimFile(path string) (bool, func(), error) {
 		return true, nil, err
 	}
 	if statErr != nil {
-		return true, func() { _ = os.Remove(path) }, nil
+		return true, func(bool) { _ = os.Remove(path) }, nil
 	}
-	return true, func() {
-		if cur, err := os.Stat(path); err == nil && os.SameFile(fi, cur) {
-			_ = os.Remove(path)
+	return true, func(locked bool) {
+		if locked {
+			removeClaimHeld(path, fi)
+			return
 		}
+		removeClaimUnlocked(path, fi)
 	}, nil
 }
 

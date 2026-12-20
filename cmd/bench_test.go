@@ -33,8 +33,8 @@ func BenchmarkCloseKeys(b *testing.B) {
 func BenchmarkLevenshtein(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
-		if d := levenshtein("DATABASE_PRIMARY_PASSWORD", "DATABASE_PRIMARY_PASSWROD"); d != 2 {
-			b.Fatalf("levenshtein = %d, want 2", d)
+		if d := editDistance("DATABASE_PRIMARY_PASSWORD", "DATABASE_PRIMARY_PASSWROD", 0, false); d != 2 {
+			b.Fatalf("editDistance = %d, want 2", d)
 		}
 	}
 }

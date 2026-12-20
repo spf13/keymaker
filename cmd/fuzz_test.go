@@ -28,12 +28,12 @@ func FuzzShellWordAndHelpers(f *testing.F) {
 		_ = wantsTerseHelp(args)
 		_, _, _ = legacyFlag(args)
 		if len(s) <= 64 && len(b) <= 64 {
-			d := levenshtein(s, b)
+			d := editDistance(s, b, 0, false)
 			if d < 0 {
 				t.Fatalf("negative distance %d", d)
 			}
 			if s == b && d != 0 {
-				t.Fatalf("levenshtein(%q, %q) = %d, want 0", s, b, d)
+				t.Fatalf("editDistance(%q, %q) = %d, want 0", s, b, d)
 			}
 		}
 		_ = parseExamples(s)

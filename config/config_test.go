@@ -81,11 +81,21 @@ func TestUserPath(t *testing.T) {
 	}
 	xdg := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", xdg)
+	want := filepath.Join(xdg, "keymaker", "config.yaml")
+	if runtime.GOOS == "darwin" {
+		// UserPath documents os.UserConfigDir's native macOS path, which
+		// ignores XDG_CONFIG_HOME: assert that path instead.
+		dir, err := os.UserConfigDir()
+		if err != nil {
+			t.Fatal(err)
+		}
+		want = filepath.Join(dir, "keymaker", "config.yaml")
+	}
 	got, err := UserPath()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := filepath.Join(xdg, "keymaker", "config.yaml"); got != want {
+	if got != want {
 		t.Errorf("UserPath = %q, want %q", got, want)
 	}
 }

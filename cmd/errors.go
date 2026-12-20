@@ -260,47 +260,13 @@ func closestFlag(c *cobra.Command, name string) string {
 		if f.Hidden {
 			return
 		}
-		if d := levenshtein(name, f.Name); d < bestD {
+		if d := editDistance(name, f.Name, 0, false); d < bestD {
 			best, bestD = f.Name, d
 		}
 	}
 	c.Flags().VisitAll(visit)
 	c.InheritedFlags().VisitAll(visit)
 	return best
-}
-
-func levenshtein(a, b string) int {
-	if len(b) > len(a) {
-		a, b = b, a
-	}
-	if len(b) == 0 {
-		return len(a)
-	}
-	var stack [128]int
-	var prev, cur []int
-	n := len(b) + 1
-	if 2*n <= len(stack) {
-		prev, cur = stack[:n], stack[n:2*n]
-	} else {
-		buf := make([]int, 2*n)
-		prev, cur = buf[:n], buf[n:]
-	}
-	for j := range n {
-		prev[j] = j
-	}
-	for i := 1; i <= len(a); i++ {
-		ai := a[i-1]
-		cur[0] = i
-		for j := 1; j <= len(b); j++ {
-			cost := 1
-			if ai == b[j-1] {
-				cost = 0
-			}
-			cur[j] = min(prev[j]+1, cur[j-1]+1, prev[j-1]+cost)
-		}
-		prev, cur = cur, prev
-	}
-	return prev[len(b)]
 }
 
 // legacyCommand turns the two-level commands keymaker shipped before the

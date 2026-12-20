@@ -214,11 +214,17 @@ func parseProbe(host string, out []byte) ([]Found, []string, error) {
 				continue
 			}
 			seen[display] = true
+			tgt, err := New(host, display)
+			if err != nil {
+				// One malformed record must not cost the whole probe, and
+				// a target discovery hands out carries New's invariants.
+				continue
+			}
 			if found == nil {
 				found = make([]Found, 0, hint)
 			}
 			found = append(found, Found{
-				Target:  Target{host: host, path: display},
+				Target:  tgt,
 				Display: display,
 				Mode:    parseProbeMode(modeStr),
 			})
