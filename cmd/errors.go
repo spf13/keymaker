@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -271,21 +270,35 @@ func closestFlag(c *cobra.Command, name string) string {
 }
 
 func levenshtein(a, b string) int {
-	prev := make([]int, len(b)+1)
-	for j := range prev {
+	if len(b) > len(a) {
+		a, b = b, a
+	}
+	if len(b) == 0 {
+		return len(a)
+	}
+	var stack [128]int
+	var prev, cur []int
+	n := len(b) + 1
+	if 2*n <= len(stack) {
+		prev, cur = stack[:n], stack[n:2*n]
+	} else {
+		buf := make([]int, 2*n)
+		prev, cur = buf[:n], buf[n:]
+	}
+	for j := range n {
 		prev[j] = j
 	}
 	for i := 1; i <= len(a); i++ {
-		cur := make([]int, len(b)+1)
+		ai := a[i-1]
 		cur[0] = i
 		for j := 1; j <= len(b); j++ {
 			cost := 1
-			if a[i-1] == b[j-1] {
+			if ai == b[j-1] {
 				cost = 0
 			}
-			cur[j] = slices.Min([]int{prev[j] + 1, cur[j-1] + 1, prev[j-1] + cost})
+			cur[j] = min(prev[j]+1, cur[j-1]+1, prev[j-1]+cost)
 		}
-		prev = cur
+		prev, cur = cur, prev
 	}
 	return prev[len(b)]
 }

@@ -6,8 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -88,7 +87,7 @@ func discoverLocal(dir string) ([]Found, error) {
 			Mode:    fi.Mode().Perm(),
 		})
 	}
-	sort.Slice(found, func(i, j int) bool { return found[i].Display < found[j].Display })
+	slices.SortFunc(found, func(a, b Found) int { return strings.Compare(a.Display, b.Display) })
 	return found, nil
 }
 
@@ -96,17 +95,33 @@ func discoverLocal(dir string) ([]Found, error) {
 // shell reads the probe.
 var ErrBadPattern = errors.New("bad file pattern")
 
-// patternRE is deliberately narrow: no quotes, spaces, semicolons, dollar
+// validPattern is deliberately narrow: no quotes, spaces, semicolons, dollar
 // signs, backticks or newlines can reach the remote shell, and a pattern can
 // never start with '-' (which a command might read as a flag). Globs, '~',
 // '.', '/' and '-' stay available because they are what file patterns use.
-var patternRE = regexp.MustCompile(`^[A-Za-z0-9._/~+*?][A-Za-z0-9._/~+*?-]*$`)
-
 func validPattern(p string) error {
-	if p == "" || len(p) > 4096 || !patternRE.MatchString(p) {
+	if p == "" || len(p) > 4096 || !isPatternChar(p[0], false) {
 		return fmt.Errorf("%w: %q", ErrBadPattern, p)
 	}
+	for i := 1; i < len(p); i++ {
+		if !isPatternChar(p[i], true) {
+			return fmt.Errorf("%w: %q", ErrBadPattern, p)
+		}
+	}
 	return nil
+}
+
+func isPatternChar(c byte, allowDash bool) bool {
+	if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+		return true
+	}
+	switch c {
+	case '.', '_', '/', '~', '+', '*', '?':
+		return true
+	case '-':
+		return allowDash
+	}
+	return false
 }
 
 // discoverRemote runs one ssh probe. The script is fixed text; every pattern
@@ -156,41 +171,89 @@ func remoteProbe(patterns []string) string {
 
 // parseProbe reads remoteProbe's records, dropping anything malformed.
 func parseProbe(host string, out []byte) ([]Found, []string, error) {
+	rest := string(out)
+	if rest == "" {
+		return nil, nil, nil
+	}
+	hint := min(strings.Count(rest, "\n")+1, 64)
+	hostOK := isValidHost(host)
 	var found []Found
 	var skipped []string
-	seen := map[string]bool{}
-	for _, line := range strings.Split(string(out), "\n") {
-		if line == "" {
+	var seen map[string]bool
+	for len(rest) > 0 {
+		nl := strings.IndexByte(rest, '\n')
+		var line string
+		if nl < 0 {
+			line = rest
+			rest = ""
+		} else {
+			line = rest[:nl]
+			rest = rest[nl+1:]
+		}
+		if len(line) < 2 || line[1] != '\t' {
 			continue
 		}
-		f := strings.Split(line, "\t")
-		switch {
-		case len(f) == 3 && f[0] == "F" && validDisplay(f[2]):
-			if seen[f[2]] {
+		switch line[0] {
+		case 'F':
+			if !hostOK {
 				continue
 			}
-			t, err := New(host, f[2])
-			if err != nil {
+			tail := line[2:]
+			tab := strings.IndexByte(tail, '\t')
+			if tab < 0 {
 				continue
 			}
-			seen[f[2]] = true
-			found = append(found, Found{Target: t, Display: f[2], Mode: parseProbeMode(f[1])})
-		case len(f) == 2 && f[0] == "R" && validDisplay(f[1]):
-			if !seen[f[1]] {
-				seen[f[1]] = true
-				skipped = append(skipped, f[1])
+			modeStr := tail[:tab]
+			display := tail[tab+1:]
+			if strings.IndexByte(display, '\t') >= 0 || !validDisplay(display) {
+				continue
 			}
+			if seen == nil {
+				seen = make(map[string]bool, hint)
+			} else if seen[display] {
+				continue
+			}
+			seen[display] = true
+			if found == nil {
+				found = make([]Found, 0, hint)
+			}
+			found = append(found, Found{
+				Target:  Target{host: host, path: display},
+				Display: display,
+				Mode:    parseProbeMode(modeStr),
+			})
+		case 'R':
+			display := line[2:]
+			if strings.IndexByte(display, '\t') >= 0 || !validDisplay(display) {
+				continue
+			}
+			if seen == nil {
+				seen = make(map[string]bool, hint)
+			} else if seen[display] {
+				continue
+			}
+			seen[display] = true
+			skipped = append(skipped, display)
 		}
 	}
-	sort.Slice(found, func(i, j int) bool { return found[i].Display < found[j].Display })
-	sort.Strings(skipped)
+	slices.SortFunc(found, func(a, b Found) int { return strings.Compare(a.Display, b.Display) })
+	slices.Sort(skipped)
 	return found, skipped, nil
 }
 
 // validDisplay rejects paths that cannot be shown safely or carried in a
 // target spec.
 func validDisplay(p string) bool {
-	return p != "" && len(p) <= 4096 && !strings.ContainsAny(p, "\x00\r\n:")
+	if p == "" || len(p) > 4096 {
+		return false
+	}
+	for i := range len(p) {
+		c := p[i]
+		if c == ':' || (c <= '\r' && (c == 0 || c == '\r' || c == '\n')) {
+			return false
+		}
+	}
+	return true
 }
 
 // parseProbeMode accepts stat's octal output; anything else means unknown.
@@ -198,7 +261,7 @@ func parseProbeMode(s string) os.FileMode {
 	if s == "" || s == "?" {
 		return 0
 	}
-	m, err := parseMode([]byte(s))
+	m, err := parseModeString(s)
 	if err != nil {
 		return 0
 	}

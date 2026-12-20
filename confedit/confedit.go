@@ -71,26 +71,55 @@ type assign struct {
 	tail string
 }
 
-var doubleEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`)
+var (
+	doubleEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`)
+	keyStartTable = func() (t [256]bool) {
+		for c := 'a'; c <= 'z'; c++ {
+			t[c] = true
+		}
+		for c := 'A'; c <= 'Z'; c++ {
+			t[c] = true
+		}
+		t['_'] = true
+		return t
+	}()
+	keyCharTable = func() (t [256]bool) {
+		t = keyStartTable
+		for c := '0'; c <= '9'; c++ {
+			t[c] = true
+		}
+		return t
+	}()
+	needsQuoteTable = func() (t [256]bool) {
+		for _, c := range []byte(" \t'\"\\$#=`;|&<>()*?[]{}~!") {
+			t[c] = true
+		}
+		return t
+	}()
+)
 
 // ValidateKey reports whether key is a valid dotenv/systemd key.
 func ValidateKey(key string) error {
 	if key == "" {
 		return fmt.Errorf("%w: empty", ErrInvalidKey)
 	}
-	for i := range len(key) {
-		c := key[i]
-		switch {
-		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c == '_':
-		case c >= '0' && c <= '9' && i > 0:
-		default:
-			return fmt.Errorf("%w %q: use letters, digits and underscores, not starting with a digit", ErrInvalidKey, key)
-		}
+	if !validKey(key) {
+		return fmt.Errorf("%w %q: use letters, digits and underscores, not starting with a digit", ErrInvalidKey, key)
 	}
 	return nil
 }
 
-func validKey(key string) bool { return ValidateKey(key) == nil }
+func validKey(key string) bool {
+	if key == "" || !keyStartTable[key[0]] {
+		return false
+	}
+	for i := 1; i < len(key); i++ {
+		if !keyCharTable[key[i]] {
+			return false
+		}
+	}
+	return true
+}
 
 // Parse splits data into lines, recording CRLF endings without altering
 // anything else. Files containing NUL bytes are refused as corrupt/binary.
@@ -164,8 +193,11 @@ func (d *Document) Bytes() []byte {
 // one but cannot be parsed, which is treated as fatal: keymaker refuses to
 // rewrite a file whose lines it does not fully understand.
 func parseLine(text string) (a assign, ok bool, err error) {
+	if text == "" || !keyStartTable[text[0]] {
+		return a, false, nil
+	}
 	switch {
-	case strings.HasPrefix(text, "Environment="):
+	case text[0] == 'E' && strings.HasPrefix(text, "Environment="):
 		const envPrefix = "Environment="
 		rest := text[len(envPrefix):]
 		if len(rest) > 0 && (rest[0] == '"' || rest[0] == '\'') {
@@ -179,11 +211,11 @@ func parseLine(text string) (a assign, ok bool, err error) {
 			if end <= 0 {
 				return a, false, fmt.Errorf("%w: unterminated quoted Environment= line", ErrUnparsable)
 			}
-			if strings.TrimSpace(rest[end+1:]) != "" {
+			if rest[end+1:] != "" && strings.TrimSpace(rest[end+1:]) != "" {
 				return a, false, fmt.Errorf("%w: quoted Environment= line with more than one assignment", ErrUnparsable)
 			}
 			inner := rest[1:end]
-			if strings.ContainsRune(inner, '\r') {
+			if strings.IndexByte(inner, '\r') >= 0 {
 				return a, false, fmt.Errorf("%w: unexpected carriage return in Environment= line", ErrUnparsable)
 			}
 			eq := strings.IndexByte(inner, '=')
@@ -200,7 +232,7 @@ func parseLine(text string) (a assign, ok bool, err error) {
 				tail:       rest[end:],
 			}, true, nil
 		}
-		if strings.ContainsRune(rest, '\r') {
+		if strings.IndexByte(rest, '\r') >= 0 {
 			return a, false, fmt.Errorf("%w: unexpected carriage return in Environment= line", ErrUnparsable)
 		}
 		// An unquoted Environment= line splits on whitespace into several
@@ -218,8 +250,8 @@ func parseLine(text string) (a assign, ok bool, err error) {
 		k.format = Systemd
 		k.head = text[:len(envPrefix)+len(k.head)]
 		return k, true, nil
-	case strings.HasPrefix(text, "export ") || strings.HasPrefix(text, "export\t"):
-		rest := strings.TrimLeft(text[len("export"):], " \t")
+	case text[0] == 'e' && (strings.HasPrefix(text, "export ") || strings.HasPrefix(text, "export\t")):
+		rest := trimLeftHT(text[len("export"):])
 		prefixLen := len(text) - len(rest)
 		k, kok, kerr := splitKV(rest)
 		if kerr != nil {
@@ -228,7 +260,7 @@ func parseLine(text string) (a assign, ok bool, err error) {
 		if !kok {
 			return a, false, nil
 		}
-		if strings.ContainsRune(text, '\r') {
+		if strings.IndexByte(text, '\r') >= 0 {
 			return a, false, fmt.Errorf("%w: unexpected carriage return in assignment", ErrUnparsable)
 		}
 		k.format = Export
@@ -242,7 +274,7 @@ func parseLine(text string) (a assign, ok bool, err error) {
 		if !kok {
 			return a, false, nil
 		}
-		if strings.ContainsRune(text, '\r') {
+		if strings.IndexByte(text, '\r') >= 0 {
 			return a, false, fmt.Errorf("%w: unexpected carriage return in assignment", ErrUnparsable)
 		}
 		k.format = Dotenv
@@ -254,14 +286,17 @@ func parseLine(text string) (a assign, ok bool, err error) {
 // surrounding quotes; an inline comment after the value, and trailing
 // whitespace, are kept in tail so they survive the rewrite.
 func splitKV(s string) (a assign, ok bool, err error) {
-	eq := strings.IndexByte(s, '=')
-	if eq <= 0 {
+	if s == "" || !keyStartTable[s[0]] {
+		return a, false, nil
+	}
+	eq := 1
+	for eq < len(s) && keyCharTable[s[eq]] {
+		eq++
+	}
+	if eq >= len(s) || s[eq] != '=' {
 		return a, false, nil
 	}
 	key := s[:eq]
-	if !validKey(key) {
-		return a, false, nil
-	}
 	a.key = key
 	a.head = s[:eq+1]
 	rest := s[eq+1:]
@@ -274,7 +309,7 @@ func splitKV(s string) (a assign, ok bool, err error) {
 			return a, false, fmt.Errorf("%w: cannot parse quoted value of %s", ErrUnparsable, key)
 		}
 		after := rest[end+1:]
-		trimmedAfter := strings.TrimLeft(after, " \t")
+		trimmedAfter := trimLeftHT(after)
 		if trimmedAfter != "" && trimmedAfter[0] != '#' {
 			return a, false, fmt.Errorf("%w: unexpected text after quoted value of %s", ErrUnparsable, key)
 		}
@@ -287,22 +322,54 @@ func splitKV(s string) (a assign, ok bool, err error) {
 	if i := commentStart(rest); i >= 0 {
 		value = rest[:i]
 	}
-	trimmed := strings.TrimRight(value, " \t")
+	trimmed := trimRightHT(value)
 	a.value = trimmed
 	a.tail = rest[len(trimmed):]
 	return a, true, nil
+}
+
+func trimLeftHT(s string) string {
+	i := 0
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i++
+	}
+	return s[i:]
+}
+
+func trimRightHT(s string) string {
+	i := len(s)
+	for i > 0 && (s[i-1] == ' ' || s[i-1] == '\t') {
+		i--
+	}
+	return s[:i]
 }
 
 // closingQuote finds the first closing quote of the style q, honoring
 // backslash escapes inside double quotes (single-quoted regions are
 // literal in dotenv and systemd).
 func closingQuote(s string, q byte) int {
+	if len(s) <= 1 {
+		return -1
+	}
+	if q == '\'' {
+		if idx := strings.IndexByte(s[1:], '\''); idx >= 0 {
+			return idx + 1
+		}
+		return -1
+	}
+	if idx := strings.IndexByte(s[1:], '"'); idx >= 0 {
+		if strings.IndexByte(s[1:1+idx], '\\') < 0 {
+			return idx + 1
+		}
+	} else {
+		return -1
+	}
 	for i := 1; i < len(s); i++ {
-		if s[i] == '\\' && q == '"' {
+		if s[i] == '\\' {
 			i++
 			continue
 		}
-		if s[i] == q {
+		if s[i] == '"' {
 			return i
 		}
 	}
@@ -313,10 +380,17 @@ func closingQuote(s string, q byte) int {
 // whitespace. A '#' at the very start of the value region is part of the
 // value, so render and parse agree on files keymaker itself wrote.
 func commentStart(s string) int {
-	for i := 1; i < len(s); i++ {
-		if s[i] == '#' && (s[i-1] == ' ' || s[i-1] == '\t') {
+	pos := 1
+	for pos < len(s) {
+		idx := strings.IndexByte(s[pos:], '#')
+		if idx < 0 {
+			return -1
+		}
+		i := pos + idx
+		if s[i-1] == ' ' || s[i-1] == '\t' {
 			return i
 		}
+		pos = i + 1
 	}
 	return -1
 }
@@ -441,7 +515,7 @@ func (d *Document) Find(key string) (Key, error) {
 // Keys lists every assignment in file order, duplicates included. It never
 // returns values.
 func (d *Document) Keys() ([]Key, error) {
-	var keys []Key
+	keys := make([]Key, 0, len(d.lines))
 	for i, l := range d.lines {
 		a, ok, err := parseLine(l.text)
 		if err != nil {
@@ -575,7 +649,12 @@ func needsQuote(s string) bool {
 	if s == "" {
 		return true
 	}
-	return strings.ContainsAny(s, " \t'\"\\$#=`;|&<>()*?[]{}~!")
+	for i := range len(s) {
+		if needsQuoteTable[s[i]] {
+			return true
+		}
+	}
+	return false
 }
 
 // escapeDouble escapes a value for a double-quoted context: backslash and the

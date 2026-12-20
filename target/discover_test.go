@@ -1,9 +1,11 @@
 package target
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -119,6 +121,27 @@ func TestParseProbe(t *testing.T) {
 	}
 	if len(skipped) != 1 || skipped[0] != "~/.secrets/locked.env" {
 		t.Errorf("skipped = %v", skipped)
+	}
+}
+
+func TestParseProbeBoundedAllocOnNewlines(t *testing.T) {
+	in := bytes.Repeat([]byte{'\n'}, 1<<20)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	found, skipped, err := parseProbe("web01", in)
+	runtime.ReadMemStats(&after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if found != nil {
+		t.Fatalf("found = %#v, want nil", found)
+	}
+	if skipped != nil {
+		t.Fatalf("skipped = %#v, want nil", skipped)
+	}
+	const maxAlloc = 8 << 20 // 8 MiB ceiling vs 110 MiB before cap
+	if delta := after.TotalAlloc - before.TotalAlloc; delta > maxAlloc {
+		t.Fatalf("parseProbe allocated %d bytes on 1 MiB newlines, want <= %d", delta, maxAlloc)
 	}
 }
 

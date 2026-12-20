@@ -1,6 +1,7 @@
 package target
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -224,5 +225,59 @@ func TestScrubRemoteDiagEdgeCases(t *testing.T) {
 				t.Errorf("scrubRemoteDiag missing [redacted]: %q", got)
 			}
 		})
+	}
+}
+
+func TestReplacePairIntoPreSizesAndClearsPrevious(t *testing.T) {
+	old := make([]byte, 0, 80)
+	backing := old[:cap(old)]
+	for i := range backing {
+		backing[i] = 'S'
+	}
+	src := []byte(strings.Repeat(`a\"b\\`, 40)) // 240 bytes
+	got := replacePairInto(old, src, '"')
+	for i, b := range backing {
+		if b != 0 {
+			t.Fatalf("previous backing array not zeroed at index %d: %q", i, b)
+		}
+	}
+	if cap(got) != len(src) {
+		t.Fatalf("cap(got) = %d, want exact pre-size %d", cap(got), len(src))
+	}
+	want := bytes.ReplaceAll(src, []byte(`\"`), []byte(`"`))
+	if !bytes.Equal(got, want) {
+		t.Fatalf("got len %d, want len %d", len(got), len(want))
+	}
+	if len(replacePairInto(got, nil, '"')) != 0 {
+		t.Fatal("expected empty output for nil src")
+	}
+}
+
+func TestScrubRemoteDiagLargeEscapedSecret(t *testing.T) {
+	small := strings.Repeat(`x\"y\\`, 14) // 84 bytes (>64B stack buffer)
+	large := strings.Repeat(`a\"b\\`, 40) // 240 bytes (forces growth)
+	unescapedLarge := strings.Repeat("a\"b\\", 40)
+	unescapedSmall := strings.Repeat("x\"y\\", 14)
+	data := []byte("SMALL=\"" + small + "\"\nLARGE=\"" + large + "\"\n")
+	stderr := []byte("err: " + unescapedSmall + " and " + unescapedLarge)
+
+	got := scrubRemoteDiag(stderr, data)
+	if strings.Contains(got, unescapedSmall) || strings.Contains(got, unescapedLarge) {
+		t.Fatalf("scrubRemoteDiag leaked secret: %q", got)
+	}
+	if strings.Count(got, "[redacted]") != 2 {
+		t.Fatalf("scrubRemoteDiag = %q, want 2 [redacted] markers", got)
+	}
+
+	singleData := []byte("KEY=\"" + large + "\"\n")
+	singleStderr := []byte("err: " + unescapedLarge)
+	// Expected: 2 heap allocs for escBuf1/escBuf2 + 1 ReplaceAll + 1 string(buf) = 4.
+	if allocs := testing.AllocsPerRun(20, func() {
+		out := scrubRemoteDiag(singleStderr, singleData)
+		if !strings.Contains(out, "[redacted]") || strings.Contains(out, unescapedLarge) {
+			t.Fatalf("unexpected scrub output: %q", out)
+		}
+	}); allocs > 5 {
+		t.Fatalf("scrubRemoteDiag allocs = %v, want <= 5 (no intermediate growth copies)", allocs)
 	}
 }

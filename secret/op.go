@@ -199,12 +199,22 @@ func idOf(m map[string]any) string {
 	return s
 }
 
+func hasCtrl(s string) bool {
+	for i := range len(s) {
+		c := s[i]
+		if c <= '\r' && (c == 0 || c == '\r' || c == '\n') {
+			return true
+		}
+	}
+	return false
+}
+
 // parseOpRef splits op://vault/item[/section]/field into its parts.
 func parseOpRef(ref string) (vault, item, section, field string, err error) {
 	if !strings.HasPrefix(ref, opScheme) {
 		return "", "", "", "", fmt.Errorf("%w: 1Password reference %q must start with %s", ErrBadSpec, ref, opScheme)
 	}
-	if strings.ContainsAny(ref, "\x00\r\n") {
+	if hasCtrl(ref) {
 		return "", "", "", "", fmt.Errorf("%w: 1Password reference %q contains control characters", ErrBadSpec, ref)
 	}
 	rest := ref[len(opScheme):]
@@ -217,7 +227,7 @@ func parseOpRef(ref string) (vault, item, section, field string, err error) {
 		return "", "", "", "", badOpRef(ref)
 	}
 	if p3, p4, hasMore := strings.Cut(rest, "/"); hasMore {
-		if p3 == "" || p4 == "" || strings.ContainsRune(p4, '/') {
+		if p3 == "" || p4 == "" || strings.IndexByte(p4, '/') >= 0 {
 			return "", "", "", "", badOpRef(ref)
 		}
 		return p1, p2, p3, p4, nil

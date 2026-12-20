@@ -103,3 +103,30 @@ func BenchmarkCheckLocal(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkListLocal(b *testing.B) {
+	dir := b.TempDir()
+	path := filepath.Join(dir, "app.env")
+	var content strings.Builder
+	content.WriteString("# Service env\n")
+	for i := range 200 {
+		fmt.Fprintf(&content, "KEY_%03d=value_%03d\n", i, i)
+	}
+	if err := os.WriteFile(path, []byte(content.String()), 0o600); err != nil {
+		b.Fatal(err)
+	}
+	tgt, err := target.Parse(path)
+	if err != nil {
+		b.Fatal(err)
+	}
+	ctx := context.Background()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		keys, err := List(ctx, tgt)
+		if err != nil || len(keys) != 200 {
+			b.Fatalf("List = %d, %v", len(keys), err)
+		}
+	}
+}

@@ -398,12 +398,19 @@ type nearKey struct {
 // API_KEY and api_key are recognized as the same intent.
 func closeKeys(keys []confedit.Key, key string) []nearKey {
 	upper := strings.ToUpper(key)
+	asciiKey := isASCII(upper)
 	var near []nearKey
 	for _, k := range keys {
 		if k.Name == key {
 			continue
 		}
-		if d := levenshtein(upper, strings.ToUpper(k.Name)); d <= 2 {
+		var d int
+		if asciiKey && isASCII(k.Name) {
+			d = levenshteinUpperASCII(upper, k.Name, 2)
+		} else {
+			d = levenshtein(upper, strings.ToUpper(k.Name))
+		}
+		if d <= 2 {
 			near = append(near, nearKey{name: k.Name, line: k.Line, dist: d})
 		}
 	}
@@ -417,4 +424,64 @@ func closeKeys(keys []confedit.Key, key string) []nearKey {
 		near = near[:3]
 	}
 	return near
+}
+
+func isASCII(s string) bool {
+	for i := range len(s) {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func upperASCII(b byte) byte {
+	if b >= 'a' && b <= 'z' {
+		return b - ('a' - 'A')
+	}
+	return b
+}
+
+// levenshteinUpperASCII returns the edit distance between already-uppercased
+// ASCII string a and ASCII string b, or limit+1 when the distance exceeds limit.
+func levenshteinUpperASCII(a, b string, limit int) int {
+	if len(a)-len(b) > limit || len(b)-len(a) > limit {
+		return limit + 1
+	}
+	if len(b) == 0 {
+		return len(a)
+	}
+	var stack [128]int
+	var prev, cur []int
+	n := len(b) + 1
+	if 2*n <= len(stack) {
+		prev, cur = stack[:n], stack[n:2*n]
+	} else {
+		buf := make([]int, 2*n)
+		prev, cur = buf[:n], buf[n:]
+	}
+	for j := range n {
+		prev[j] = j
+	}
+	for i := 1; i <= len(a); i++ {
+		ai := a[i-1]
+		cur[0] = i
+		rowMin := i
+		for j := 1; j <= len(b); j++ {
+			cost := 1
+			if ai == upperASCII(b[j-1]) {
+				cost = 0
+			}
+			v := min(prev[j]+1, cur[j-1]+1, prev[j-1]+cost)
+			cur[j] = v
+			if v < rowMin {
+				rowMin = v
+			}
+		}
+		if rowMin > limit {
+			return limit + 1
+		}
+		prev, cur = cur, prev
+	}
+	return prev[len(b)]
 }

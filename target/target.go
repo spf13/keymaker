@@ -65,7 +65,7 @@ func Parse(spec string) (Target, error) {
 	if spec == "" {
 		return Target{}, fmt.Errorf("%w: empty", ErrBadTarget)
 	}
-	if strings.ContainsAny(spec, "\x00\r\n") {
+	if hasCtrl(spec) {
 		return Target{}, fmt.Errorf("%w: path contains control characters", ErrBadTarget)
 	}
 	host, path, remote := splitRemote(spec)
@@ -91,10 +91,20 @@ func New(host, path string) (Target, error) {
 	if path == "" {
 		return Target{}, fmt.Errorf("%w: %q needs a path after ':'", ErrBadTarget, host)
 	}
-	if strings.ContainsAny(path, "\x00\r\n") {
+	if hasCtrl(path) {
 		return Target{}, fmt.Errorf("%w: path contains control characters", ErrBadTarget)
 	}
 	return Target{host: host, path: path}, nil
+}
+
+func hasCtrl(s string) bool {
+	for i := range len(s) {
+		c := s[i]
+		if c <= '\r' && (c == 0 || c == '\r' || c == '\n') {
+			return true
+		}
+	}
+	return false
 }
 
 // Host returns the ssh host, or "" for a local file.
@@ -135,20 +145,61 @@ func splitRemote(spec string) (host, path string, remote bool) {
 	return host, path, true
 }
 
-// hostRE accepts resolvable hostnames, user@host pairs and bracketed IPv6
-// literals, and rejects anything that could change how ssh itself parses its
-// command line.
-var hostRE = regexp.MustCompile(`^(?:[A-Za-z0-9_][A-Za-z0-9_.-]*@)?(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9_][A-Za-z0-9_.-]*)$`)
-
-// ValidHost reports whether host is a host ssh can be given. The pattern is
-// checked directly, so a one-letter host is a host (not a drive letter) and
-// nothing starting with '-' or carrying shell syntax can reach ssh's own
-// option parsing.
+// ValidHost reports whether host is a host ssh can be given. It accepts
+// resolvable hostnames, user@host pairs and bracketed IPv6 literals, and
+// rejects anything starting with '-' or carrying shell syntax that could
+// reach ssh's own option parsing. A one-letter host stays a host (not a drive
+// letter).
 func ValidHost(host string) error {
-	if !hostRE.MatchString(host) {
+	if !isValidHost(host) {
 		return fmt.Errorf("%w: host %q", ErrBadTarget, host)
 	}
 	return nil
+}
+
+func isValidHost(host string) bool {
+	if host == "" {
+		return false
+	}
+	if at := strings.IndexByte(host, '@'); at >= 0 {
+		if !isValidHostWord(host[:at]) {
+			return false
+		}
+		host = host[at+1:]
+	}
+	if host == "" {
+		return false
+	}
+	if host[0] == '[' {
+		if len(host) < 3 || host[len(host)-1] != ']' {
+			return false
+		}
+		for i := 1; i < len(host)-1; i++ {
+			c := host[i]
+			if !((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f') || c == ':' || c == '.') {
+				return false
+			}
+		}
+		return true
+	}
+	return isValidHostWord(host)
+}
+
+func isValidHostWord(s string) bool {
+	if s == "" {
+		return false
+	}
+	c := s[0]
+	if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c = s[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 // unitRE accepts systemd unit names, rejecting leading '-' so unit names can
@@ -184,14 +235,35 @@ func readLocal(path string) (File, error) {
 	if fi.Size() > maxFileBytes {
 		return File{}, fmt.Errorf("reading %s: file exceeds maximum size (%d bytes)", path, maxFileBytes)
 	}
-	data, err := io.ReadAll(io.LimitReader(f, maxFileBytes+1))
-	if err != nil {
-		clear(data)
-		return File{}, fmt.Errorf("reading %s: %w", path, err)
+	initCap := 64
+	if s := fi.Size(); s > 0 && s <= maxFileBytes {
+		initCap = int(s) + 1
 	}
-	if len(data) > maxFileBytes {
-		clear(data)
-		return File{}, fmt.Errorf("reading %s: file exceeds maximum size (%d bytes)", path, maxFileBytes)
+	data := make([]byte, 0, initCap)
+	for {
+		if len(data) == cap(data) {
+			nextCap := cap(data) * 2
+			if nextCap > maxFileBytes+1 {
+				nextCap = maxFileBytes + 1
+			}
+			grown := make([]byte, len(data), nextCap)
+			copy(grown, data)
+			clear(data)
+			data = grown
+		}
+		n, rerr := f.Read(data[len(data):cap(data)])
+		data = data[:len(data)+n]
+		if len(data) > maxFileBytes {
+			clear(data)
+			return File{}, fmt.Errorf("reading %s: file exceeds maximum size (%d bytes)", path, maxFileBytes)
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			clear(data)
+			return File{}, fmt.Errorf("reading %s: %w", path, rerr)
+		}
 	}
 	return File{Data: data, Mode: fi.Mode().Perm()}, nil
 }
@@ -269,21 +341,21 @@ func (t Target) Mode(ctx context.Context) (os.FileMode, error) {
 }
 
 func parseMode(out []byte) (os.FileMode, error) {
-	s := strings.TrimSpace(string(out))
+	return parseModeString(string(out))
+}
+
+func parseModeString(raw string) (os.FileMode, error) {
+	s := strings.TrimSpace(raw)
 	if s == "" || len(s) > 6 {
 		return 0, fmt.Errorf("bad mode output %q", s)
 	}
+	var m uint64
 	for i := range len(s) {
-		if s[i] < '0' || s[i] > '7' {
+		c := s[i]
+		if c < '0' || c > '7' {
 			return 0, fmt.Errorf("bad mode output %q", s)
 		}
-	}
-	if len(s) > 4 {
-		s = s[len(s)-4:]
-	}
-	m, err := strconv.ParseUint(s, 8, 32)
-	if err != nil {
-		return 0, fmt.Errorf("bad mode output %q", strings.TrimSpace(string(out)))
+		m = m<<3 | uint64(c-'0')
 	}
 	return os.FileMode(m).Perm(), nil
 }
@@ -650,11 +722,38 @@ func scrubRemoteDiag(stderr, data []byte) string {
 	if len(data) == 0 {
 		return strings.TrimSpace(string(stderr))
 	}
-	buf := bytes.Clone(stderr)
-	// Scrub the whole piped file first.
-	if bytes.Contains(buf, data) {
-		buf = bytes.ReplaceAll(buf, data, redactedBytes)
+	buf := stderr
+	var present [256]bool
+	for _, b := range buf {
+		present[b] = true
 	}
+	redactedMarked := false
+	markRedacted := func() {
+		if !redactedMarked {
+			redactedMarked = true
+			for _, b := range redactedBytes {
+				present[b] = true
+			}
+		}
+	}
+	// Scrub the whole piped file first.
+	if mayContain(&present, buf, data) && bytes.Contains(buf, data) {
+		buf = bytes.ReplaceAll(buf, data, redactedBytes)
+		markRedacted()
+	}
+	var stack1, stack2 [64]byte
+	escBuf1 := stack1[:0]
+	escBuf2 := stack2[:0]
+	defer func() {
+		clear(stack1[:])
+		clear(stack2[:])
+		if cap(escBuf1) > len(stack1) {
+			clear(escBuf1[:cap(escBuf1)])
+		}
+		if cap(escBuf2) > len(stack2) {
+			clear(escBuf2[:cap(escBuf2)])
+		}
+	}()
 	// Scrub each line (with and without CRLF) and any non-trivial assignment
 	// value so a remote that echoes a single line or bare value is covered.
 	rest := data
@@ -668,24 +767,63 @@ func scrubRemoteDiag(stderr, data []byte) string {
 			line = rest[:nl]
 			rest = rest[nl+1:]
 		}
-		trimmed := bytes.TrimSuffix(line, []byte("\r"))
-		if len(trimmed) > 0 && bytes.Contains(buf, trimmed) {
+		trimmed := line
+		if len(trimmed) > 0 && trimmed[len(trimmed)-1] == '\r' {
+			trimmed = trimmed[:len(trimmed)-1]
+		}
+		if mayContain(&present, buf, trimmed) && bytes.Contains(buf, trimmed) {
 			buf = bytes.ReplaceAll(buf, trimmed, redactedBytes)
+			markRedacted()
 		}
 		if val := extractSecretFragment(trimmed); len(val) >= 4 {
-			if bytes.Contains(buf, val) {
+			if mayContain(&present, buf, val) && bytes.Contains(buf, val) {
 				buf = bytes.ReplaceAll(buf, val, redactedBytes)
+				markRedacted()
 			}
-			if bytes.Contains(val, []byte(`\"`)) || bytes.Contains(val, []byte(`\\`)) {
-				unescaped := bytes.ReplaceAll(bytes.ReplaceAll(val, []byte(`\"`), []byte(`"`)), []byte(`\\`), []byte(`\`))
-				if len(unescaped) >= 4 && bytes.Contains(buf, unescaped) {
-					buf = bytes.ReplaceAll(buf, unescaped, redactedBytes)
+			if bytes.IndexByte(val, '\\') >= 0 && (bytes.Contains(val, escQuote) || bytes.Contains(val, escSlash)) {
+				escBuf1 = replacePairInto(escBuf1[:0], val, '"')
+				escBuf2 = replacePairInto(escBuf2[:0], escBuf1, '\\')
+				if len(escBuf2) >= 4 && mayContain(&present, buf, escBuf2) && bytes.Contains(buf, escBuf2) {
+					buf = bytes.ReplaceAll(buf, escBuf2, redactedBytes)
+					markRedacted()
 				}
-				clear(unescaped)
 			}
 		}
 	}
 	return strings.TrimSpace(string(buf))
+}
+
+// mayContain is a sound pre-filter: false guarantees bytes.Contains(buf, needle)
+// is false, assuming present marks every byte value occurring in buf.
+func mayContain(present *[256]bool, buf, needle []byte) bool {
+	n := len(needle)
+	return n > 0 && n <= len(buf) && present[needle[0]] && present[needle[n-1]] && present[needle[n/2]]
+}
+
+var (
+	escQuote = []byte(`\"`)
+	escSlash = []byte(`\\`)
+)
+
+// replacePairInto writes src into dst[:0] with every non-overlapping
+// occurrence of backslash+target replaced by target. If dst lacks capacity for
+// len(src), its previous backing array is cleared before allocating a new one.
+func replacePairInto(dst, src []byte, target byte) []byte {
+	if cap(dst) < len(src) {
+		clear(dst[:cap(dst)])
+		dst = make([]byte, 0, len(src))
+	} else {
+		dst = dst[:0]
+	}
+	for i := 0; i < len(src); i++ {
+		if src[i] == '\\' && i+1 < len(src) && src[i+1] == target {
+			dst = append(dst, target)
+			i++
+			continue
+		}
+		dst = append(dst, src[i])
+	}
+	return dst
 }
 
 // extractSecretFragment extracts the value portion from a config assignment
