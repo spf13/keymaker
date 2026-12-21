@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 )
@@ -31,5 +32,33 @@ func TestEditDistance(t *testing.T) {
 				t.Errorf("editDistance(%q...) = %d, want %d", tc.a[:min(len(tc.a), 16)], got, tc.want)
 			}
 		})
+	}
+}
+
+// A retired two-level command points at its replacement without doubling the
+// prefix: the rendered output reads "Run: keymaker set ...", never
+// "Run: use: ...".
+func TestLegacyCommandHintHasNoDoubledPrefix(t *testing.T) {
+	cases := []struct {
+		args []string
+		want string
+	}{
+		{[]string{"keys", "update", "API_KEY"}, "Error: keys update was replaced\nRun: keymaker set KEY [--new | --existing]\n"},
+		{[]string{"keys", "list"}, "Error: keys list was replaced\nRun: keymaker list\n"},
+		{[]string{"backups", "list"}, "Error: backups list was replaced\nRun: keymaker backups\n"},
+	}
+	for _, tc := range cases {
+		e := legacyCommand(tc.args)
+		if e == nil {
+			t.Fatalf("legacyCommand(%q) = nil", tc.args)
+		}
+		var buf bytes.Buffer
+		writeError(&buf, e, false, palette{})
+		if got := buf.String(); got != tc.want {
+			t.Errorf("legacyCommand(%q) rendered %q, want %q", tc.args, got, tc.want)
+		}
+		if strings.Contains(buf.String(), "Run: use:") {
+			t.Errorf("legacyCommand(%q) rendered a doubled prefix: %q", tc.args, buf.String())
+		}
 	}
 }

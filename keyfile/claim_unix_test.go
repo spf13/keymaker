@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // A competing first writer that took the freed inode and locked it may be
@@ -81,5 +82,42 @@ func TestClaimCleanupRemovesAnUntouchedClaim(t *testing.T) {
 		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("held=%v: an untouched claimed file was left behind: %v", held, err)
 		}
+	}
+}
+
+// A FIFO left at the claim path must never be opened for a blocking read: the
+// cleanup opens with O_NONBLOCK and unlinks only a regular file, so it returns
+// promptly and leaves the FIFO in place.
+func TestClaimCleanupFIFODoesNotBlock(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, ".env")
+	claimed, cleanup, err := claimFile(path)
+	if err != nil || !claimed {
+		t.Fatalf("claimFile = %v, %v", claimed, err)
+	}
+	fi, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanup(true)
+	if err := syscall.Mkfifo(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		removeClaimUnlocked(path, fi)
+	}()
+	select {
+	case <-done:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("removeClaimUnlocked blocked on a FIFO")
+	}
+	cur, err := os.Lstat(path)
+	if err != nil {
+		t.Fatalf("cleanup removed the FIFO: %v", err)
+	}
+	if cur.Mode()&os.ModeNamedPipe == 0 {
+		t.Fatalf("claim path is %v, want a FIFO", cur.Mode())
 	}
 }

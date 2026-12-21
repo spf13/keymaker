@@ -294,7 +294,7 @@ func legacyCommand(args []string) *Error {
 			Code:     "USAGE",
 			ExitCode: ExitUsage,
 			Message:  fmt.Sprintf("%s was replaced", strings.Join(words, " ")),
-			Run:      "use: " + run,
+			Run:      run,
 		}
 	}
 	switch words[0] {

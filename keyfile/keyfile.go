@@ -290,7 +290,11 @@ func claimFile(path string) (bool, func(locked bool), error) {
 		return true, nil, err
 	}
 	if statErr != nil {
-		return true, func(bool) { _ = os.Remove(path) }, nil
+		// Without the inode there is nothing to prove the name still
+		// reaches the claim, so leave it in place rather than unlink a
+		// file a competing writer may have taken. The next read reports
+		// the leftover.
+		return true, func(bool) {}, nil
 	}
 	return true, func(locked bool) {
 		if locked {

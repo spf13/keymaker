@@ -515,7 +515,7 @@ func (d *Document) Find(key string) (Key, error) {
 // Keys lists every assignment in file order, duplicates included. It never
 // returns values.
 func (d *Document) Keys() ([]Key, error) {
-	keys := make([]Key, 0, len(d.lines))
+	keys := make([]Key, 0, min(len(d.lines), 64))
 	for i, l := range d.lines {
 		a, ok, err := parseLine(l.text)
 		if err != nil {

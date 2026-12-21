@@ -1,6 +1,7 @@
 package confedit
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -204,6 +205,32 @@ func TestParseRoundTrip(t *testing.T) {
 		}
 		if got := string(doc.Bytes()); got != in {
 			t.Errorf("round trip = %q, want %q", got, in)
+		}
+	}
+}
+
+// Keys caps its initial capacity, so a document far larger than the cap must
+// still list every assignment, in file order.
+func TestKeysLargeDocument(t *testing.T) {
+	var b strings.Builder
+	const n = 500
+	for i := range n {
+		fmt.Fprintf(&b, "K%d=v%d\n", i, i)
+	}
+	doc, err := Parse([]byte(b.String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys, err := doc.Keys()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != n {
+		t.Fatalf("Keys() returned %d keys, want %d", len(keys), n)
+	}
+	for i, k := range keys {
+		if k.Name != fmt.Sprintf("K%d", i) || k.Line != i+1 {
+			t.Fatalf("key %d = %+v, want K%d on line %d", i, k, i, i+1)
 		}
 	}
 }
