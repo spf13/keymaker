@@ -274,7 +274,8 @@ func removeClaimHeld(path string, claim os.FileInfo) {
 // read or write to report with its own context. The cleanup takes whether the
 // caller holds the inode flock: held, it trusts the lock and checks the inode;
 // not held, it re-locks the inode non-blockingly first, so it never unlinks a
-// file a competing writer has taken.
+// file a competing writer has taken. A failed close cleans up the same way,
+// and only when the inode is known.
 func claimFile(path string) (bool, func(locked bool), error) {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
@@ -283,10 +284,16 @@ func claimFile(path string) (bool, func(locked bool), error) {
 	}
 	fi, statErr := f.Stat()
 	if err := f.Close(); err != nil {
-		// The file was just created exclusively, so it is ours to unlink:
-		// an empty 0600 file nobody wrote would look like a configured
-		// secret file on the next run.
-		_ = os.Remove(path)
+		if statErr == nil {
+			// The inode is known: remove the empty 0600 file the claim
+			// created, which untouched would look like a configured
+			// secret file on the next run, but only while the name still
+			// reaches that inode, so a file swapped in at the path after
+			// the close survives.
+			removeClaimUnlocked(path, fi)
+		}
+		// Without the inode nothing proves the name still reaches the
+		// claim: leave the leftover for the next read to report.
 		return true, nil, err
 	}
 	if statErr != nil {
